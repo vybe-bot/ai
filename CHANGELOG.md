@@ -1,0 +1,15 @@
+# Changelog
+
+All notable changes to `@vybebot/ai` will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.0] - 2026-12-13
+
+### Added
+- Provider-agnostic AI client (`createAI`, default `ai` instance) wrapping AI SDK v7 with `chat`, `stream`, `text`, `embed`, `run`, and `getAIConfig`.
+- Built-in provider registry supporting the VybeBot AI Gateway, native Anthropic, native Google Gemini, native OpenAI, OpenRouter, Groq, DeepSeek, Mistral, xAI, Together, Ollama, and custom `AI_BASE_URL` endpoints.
+- Automatic `Idempotency-Key` header generation and reuse across retries for VybeBot gateway requests, honoring `Retry-After`.
+- Typed error hierarchy (`AIConfigError`, `AIAuthError`, `AIInsufficientCreditsError`, `AIRateLimitError`, `AIUpstreamError`, `AIError`) with `isAIUnavailable` and `AI_UNAVAILABLE_MESSAGE`.
+- Bot helpers: multi-step tool loop (`ai.run`), SQLite-backed conversation memory (`ai.memory`), fenced-code-block-aware message splitting (`ai.split`), and per-user sliding-window cooldowns (`ai.cooldown`).

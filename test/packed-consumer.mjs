@@ -1,0 +1,128 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const project = mkdtempSync(join(tmpdir(), "vybebot-ai-consumer-"));
+const npmCli = process.env.npm_execpath;
+if (!npmCli) throw new Error("Run the consumer test with npm run test:pack");
+
+function run(args, cwd) {
+  const result = spawnSync(process.execPath, args, { cwd, stdio: "inherit" });
+  assert.equal(result.status, 0, result.error?.message);
+}
+
+try {
+  const packed = spawnSync(
+    process.execPath,
+    [npmCli, "pack", "--json", "--pack-destination", project],
+    {
+      cwd: process.cwd(),
+      stdio: ["ignore", "pipe", "inherit"],
+      encoding: "utf8",
+    },
+  );
+  assert.equal(packed.status, 0, packed.error?.message);
+  const [{ filename }] = JSON.parse(
+    packed.stdout.slice(packed.stdout.indexOf("[")),
+  );
+
+  writeFileSync(
+    join(project, "package.json"),
+    JSON.stringify({ private: true, type: "module" }),
+  );
+  run(
+    [npmCli, "install", "--omit=optional", "--no-audit", "--no-fund", "./" + filename],
+    project,
+  );
+
+  // ESM consumer test with an in-process fake OpenAI-compatible gateway server.
+  run(
+    [
+      "--input-type=module",
+      "-e",
+      `
+      import assert from "node:assert/strict";
+      import { createServer } from "node:http";
+      import { mkdtempSync } from "node:fs";
+      import { tmpdir } from "node:os";
+      import { join } from "node:path";
+      import {
+        ai,
+        createAI,
+        getAIConfig,
+        isAIUnavailable,
+        AI_UNAVAILABLE_MESSAGE,
+        AIConfigError,
+      } from "@vybebot/ai";
+
+      assert.match(AI_UNAVAILABLE_MESSAGE, /AI is unavailable right now/i);
+      assert.equal(isAIUnavailable(new AIConfigError("missing")), true);
+      assert.deepEqual(ai.split("hello world", "discord"), ["hello world"]);
+      assert.equal(ai.cooldown.allow("u1", { perMinute: 2 }), true);
+
+      const mem = ai.memory("packed-conv", {
+        persistentDataDir: mkdtempSync(join(tmpdir(), "vybebot-ai-pack-mem-")),
+        system: "Be concise.",
+      });
+      assert.equal(mem.with("hi").length, 2);
+      mem.save("hello!");
+      assert.equal(mem.messages().length, 2);
+      mem.close();
+
+      let seenIdempotencyKey = null;
+      const server = createServer((req, res) => {
+        seenIdempotencyKey = req.headers["idempotency-key"];
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          id: "chatcmpl-pack",
+          object: "chat.completion",
+          created: 1700000000,
+          model: "vybebot/fast",
+          choices: [{ index: 0, message: { role: "assistant", content: "packed ok" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
+        }));
+      });
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const { port } = server.address();
+      try {
+        const env = {
+          VYBEBOT_AI_BASE_URL: "http://127.0.0.1:" + port + "/v1",
+          VYBEBOT_AI_API_KEY: "vbai_pack_test",
+        };
+        const cfg = getAIConfig({ env });
+        assert.equal(cfg.provider, "vybebot");
+        assert.equal(cfg.model, "vybebot/fast");
+
+        const client = createAI({ env });
+        const reply = await client.text("ping");
+        assert.equal(reply, "packed ok");
+        assert.equal(typeof seenIdempotencyKey, "string");
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+      `,
+    ],
+    project,
+  );
+
+  // CJS compatibility test (Node >= 22.13 require(esm)).
+  run(
+    [
+      "--input-type=commonjs",
+      "-e",
+      `
+      const assert = require("node:assert/strict");
+      const { ai, createAI, splitMessage, isAIUnavailable } = require("@vybebot/ai");
+      assert.equal(typeof ai.chat, "function");
+      assert.equal(typeof createAI, "function");
+      assert.equal(typeof isAIUnavailable, "function");
+      assert.deepEqual(splitMessage("hello", "telegram"), ["hello"]);
+      `,
+    ],
+    project,
+  );
+} finally {
+  rmSync(project, { recursive: true, force: true });
+}

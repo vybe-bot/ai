@@ -1,0 +1,68 @@
+{
+  "name": "@vybebot/ai",
+  "version": "1.0.0",
+  "description": "Provider-agnostic AI client and bot helpers for VybeBot (Discord and Telegram bots).",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vybe-bot/ai.git"
+  },
+  "homepage": "https://github.com/vybe-bot/ai#readme",
+  "bugs": {
+    "url": "https://github.com/vybe-bot/ai/issues"
+  },
+  "keywords": [
+    "vybebot",
+    "ai",
+    "llm",
+    "discord",
+    "telegram",
+    "bot",
+    "openai",
+    "anthropic",
+    "gemini"
+  ],
+  "private": false,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "test": "vitest run src",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "test:pack": "node test/packed-consumer.mjs"
+  },
+  "dependencies": {
+    "@ai-sdk/anthropic": "^4.0.120",
+    "@ai-sdk/google": "^4.0.139",
+    "@ai-sdk/openai": "^4.0.134",
+    "@ai-sdk/openai-compatible": "^3.0.105",
+    "ai": "^7.1.5"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.7.0",
+    "vitest": "^4.1.7"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}
