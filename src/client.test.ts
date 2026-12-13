@@ -356,6 +356,14 @@ describe("createAI client (fake server)", () => {
       result: { tempC: 28, condition: "sunny" },
     });
     expect(result.usage.totalTokens).toBe(45);
+    // Each step in a multi-step tool loop sends a distinct request body, so each
+    // step must carry its own Idempotency-Key to avoid gateway 409 conflicts.
+    expect(srv.requests).toHaveLength(2);
+    const step1Key = srv.requests[0].headers["idempotency-key"];
+    const step2Key = srv.requests[1].headers["idempotency-key"];
+    expect(typeof step1Key).toBe("string");
+    expect(typeof step2Key).toBe("string");
+    expect(step2Key).not.toBe(step1Key);
   });
 
   it("stops tool loop when maxSteps is reached", async () => {

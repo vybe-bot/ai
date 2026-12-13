@@ -389,7 +389,11 @@ function createAIClientInternal(
     const config = getResolvedConfig();
     const factory = createProviderModelFactory(config, options.headers);
     const modelId = callOptions.model ?? config.model;
-    const headers = buildCallHeaders(config, options.headers, callOptions.headers);
+    const baseStepHeaders: Record<string, string> = {
+      ...options.headers,
+      ...callOptions.headers,
+    };
+    const explicitIdempotencyKey = hasHeader(baseStepHeaders, "Idempotency-Key");
     const maxSteps = Math.max(1, callOptions.maxSteps ?? DEFAULT_MAX_STEPS);
     const output = buildOutputOption(callOptions.json);
 
@@ -400,6 +404,16 @@ function createAIClientInternal(
         system: callOptions.system,
         tools: convertTools(callOptions.tools, true),
         stopWhen: stepCountIs(maxSteps),
+        ...(config.isGateway && !explicitIdempotencyKey
+          ? {
+              prepareStep: () => ({
+                model: createProviderModelFactory(config, {
+                  ...baseStepHeaders,
+                  "Idempotency-Key": randomUUID(),
+                }).languageModel(modelId),
+              }),
+            }
+          : {}),
         ...(output ? { output } : {}),
         maxOutputTokens: callOptions.maxTokens,
         temperature: callOptions.temperature,
@@ -407,7 +421,8 @@ function createAIClientInternal(
         stopSequences: callOptions.stop ? [...callOptions.stop] : undefined,
         maxRetries: callOptions.maxRetries ?? options.maxRetries ?? DEFAULT_MAX_RETRIES,
         abortSignal: callOptions.abortSignal,
-        headers,
+        headers:
+          Object.keys(baseStepHeaders).length > 0 ? baseStepHeaders : undefined,
       });
 
       const steps: AIRunStep[] = result.steps.map((step) => ({
