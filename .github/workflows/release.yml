@@ -21,4 +21,4 @@ jobs:
       - run: npm test
       - run: npm run typecheck
       - run: npm run test:pack
-      - run: npm publish --provenance --access public
+      - run: npm stage publish --provenance --access public
