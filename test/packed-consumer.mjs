@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,17 +16,15 @@ function run(args, cwd) {
 try {
   const packed = spawnSync(
     process.execPath,
-    [npmCli, "pack", "--json", "--pack-destination", project],
+    [npmCli, "pack", "--pack-destination", project],
     {
       cwd: process.cwd(),
-      stdio: ["ignore", "pipe", "inherit"],
-      encoding: "utf8",
+      stdio: "inherit",
     },
   );
   assert.equal(packed.status, 0, packed.error?.message);
-  const [{ filename }] = JSON.parse(
-    packed.stdout.slice(packed.stdout.indexOf("[")),
-  );
+  const filename = readdirSync(project).find((file) => file.endsWith(".tgz"));
+  assert.ok(filename, "Expected npm pack to produce a .tgz archive");
 
   writeFileSync(
     join(project, "package.json"),
