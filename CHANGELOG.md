@@ -5,6 +5,18 @@ All notable changes to `@vybebot/ai` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - Unreleased
+
+### Added
+- `AIErrorReason` (`reason` property on `AIError`), `AIRequestError`, `aiErrorMessage(error, { locale, audience })` (12 locales, `member` and `owner` audiences), and `setAIErrorHandler` / `onError` client option with rate-limited default logging.
+- `X-VybeBot-SDK` header sent on all VybeBot gateway requests.
+- One-time warning when `PERSISTENT_DATA_DIR` is unset and conversation memory falls back to RAM.
+
+### Fixed
+- Hoist `{ role: "system" }` entries from `messages` (including `ai.memory(..., { system })`) into `system` in `chat`, `stream`, and `run`.
+- `isAIUnavailable(error)` now returns `false` for `not_configured`, `bad_request`, `model_unavailable`, and `aborted` (previously misclassified `AIConfigError` and local prompt errors as outages).
+- Cache one SQLite `DatabaseSync` connection per resolved path with `process.once("exit")` cleanup; `memory.close()` is now a safe no-op.
+
 ## [1.0.0] - 2026-12-13
 
 ### Added
