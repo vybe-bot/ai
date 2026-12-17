@@ -14,7 +14,10 @@ jobs:
           node-version: 24
       - run: npm ci
       - run: npm run build
+      - run: node scripts/gen-api-reference.mjs
+      - run: git diff --exit-code skill/references/api-reference.md
       - run: npm run typecheck
       - run: npx tsc -p examples/discord-recipes/tsconfig.json --noEmit
       - run: npm test
       - run: npm run test:pack
+      - run: node scripts/check-skill.mjs
