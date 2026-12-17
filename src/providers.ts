@@ -17,6 +17,8 @@ export const BUILT_IN_PROVIDERS: Readonly<Record<string, AIProviderDefinition>> 
     id: "vybebot",
     kind: "openai-compatible",
     defaultModel: "vybebot/fast",
+    smartModel: "vybebot/smart",
+    visionModel: "vybebot/vision",
     defaultEmbeddingModel: "vybebot/embed",
     supportsEmbeddings: true,
     apiKeyRequired: true,
@@ -25,6 +27,8 @@ export const BUILT_IN_PROVIDERS: Readonly<Record<string, AIProviderDefinition>> 
     id: "openai",
     kind: "openai",
     defaultModel: "gpt-4o-mini",
+    smartModel: "gpt-4o",
+    visionModel: "gpt-4o",
     defaultEmbeddingModel: "text-embedding-3-small",
     supportsEmbeddings: true,
     apiKeyRequired: true,
@@ -33,6 +37,8 @@ export const BUILT_IN_PROVIDERS: Readonly<Record<string, AIProviderDefinition>> 
     id: "anthropic",
     kind: "anthropic",
     defaultModel: "claude-sonnet-4-5",
+    smartModel: "claude-opus-4-1",
+    visionModel: "claude-sonnet-4-5",
     supportsEmbeddings: false,
     apiKeyRequired: true,
   },
@@ -40,6 +46,8 @@ export const BUILT_IN_PROVIDERS: Readonly<Record<string, AIProviderDefinition>> 
     id: "google",
     kind: "google",
     defaultModel: "gemini-2.5-flash",
+    smartModel: "gemini-2.5-pro",
+    visionModel: "gemini-2.5-flash",
     defaultEmbeddingModel: "text-embedding-004",
     supportsEmbeddings: true,
     apiKeyRequired: true,
@@ -49,6 +57,8 @@ export const BUILT_IN_PROVIDERS: Readonly<Record<string, AIProviderDefinition>> 
     kind: "openai-compatible",
     baseURL: "https://openrouter.ai/api/v1",
     defaultModel: "openai/gpt-4o-mini",
+    smartModel: "openai/gpt-4o",
+    visionModel: "openai/gpt-4o-mini",
     defaultEmbeddingModel: "openai/text-embedding-3-small",
     supportsEmbeddings: true,
     apiKeyRequired: true,
@@ -58,6 +68,8 @@ export const BUILT_IN_PROVIDERS: Readonly<Record<string, AIProviderDefinition>> 
     kind: "openai-compatible",
     baseURL: "https://api.groq.com/openai/v1",
     defaultModel: "llama-3.3-70b-versatile",
+    smartModel: "llama-3.3-70b-versatile",
+    visionModel: "llama-3.2-90b-vision-preview",
     supportsEmbeddings: false,
     apiKeyRequired: true,
   },
@@ -66,6 +78,7 @@ export const BUILT_IN_PROVIDERS: Readonly<Record<string, AIProviderDefinition>> 
     kind: "openai-compatible",
     baseURL: "https://api.deepseek.com/v1",
     defaultModel: "deepseek-chat",
+    smartModel: "deepseek-reasoner",
     supportsEmbeddings: false,
     apiKeyRequired: true,
   },
@@ -74,6 +87,8 @@ export const BUILT_IN_PROVIDERS: Readonly<Record<string, AIProviderDefinition>> 
     kind: "openai-compatible",
     baseURL: "https://api.mistral.ai/v1",
     defaultModel: "mistral-small-latest",
+    smartModel: "mistral-large-latest",
+    visionModel: "pixtral-12b-latest",
     defaultEmbeddingModel: "mistral-embed",
     supportsEmbeddings: true,
     apiKeyRequired: true,
@@ -81,8 +96,10 @@ export const BUILT_IN_PROVIDERS: Readonly<Record<string, AIProviderDefinition>> 
   xai: {
     id: "xai",
     kind: "openai-compatible",
-    baseURL: "https://api.x.ai/v1",
+    baseURL: "https://api.xai.com/v1",
     defaultModel: "grok-3-mini",
+    smartModel: "grok-3",
+    visionModel: "grok-2-vision-1212",
     supportsEmbeddings: false,
     apiKeyRequired: true,
   },
@@ -91,6 +108,8 @@ export const BUILT_IN_PROVIDERS: Readonly<Record<string, AIProviderDefinition>> 
     kind: "openai-compatible",
     baseURL: "https://api.together.xyz/v1",
     defaultModel: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+    smartModel: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+    visionModel: "meta-llama/Llama-3.2-11B-Vision-Instruct-Turbo",
     defaultEmbeddingModel: "togethercomputer/m2-bert-80M-8k-retrieval",
     supportsEmbeddings: true,
     apiKeyRequired: true,
@@ -100,6 +119,8 @@ export const BUILT_IN_PROVIDERS: Readonly<Record<string, AIProviderDefinition>> 
     kind: "openai-compatible",
     baseURL: "http://localhost:11434/v1",
     defaultModel: "llama3.2",
+    smartModel: "llama3.2",
+    visionModel: "llama3.2-vision",
     defaultEmbeddingModel: "nomic-embed-text",
     supportsEmbeddings: true,
     apiKeyRequired: false,
@@ -121,12 +142,55 @@ export function normalizeProviderName(name: string | undefined): string | undefi
   return PROVIDER_ALIASES[cleaned] ?? cleaned;
 }
 
-export function resolveAIConfig(
+function getPerProviderEnvKey(
+  env: AIEnv,
+  rawName: string,
+  normalizedId: string,
+): string | undefined {
+  const normKey = `AI_API_KEY_${normalizedId.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
+  const rawKey = `AI_API_KEY_${rawName.trim().toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
+  return normalizeEnvValue(env[normKey]) ?? normalizeEnvValue(env[rawKey]);
+}
+
+function resolveSingleProviderConfig(
+  providerId: string,
+  options: {
+    readonly apiKey?: string;
+    readonly baseURL?: string;
+    readonly model?: string;
+    readonly embeddingModel?: string;
+  },
+): ResolvedAIConfig {
+  if (!(providerId in BUILT_IN_PROVIDERS)) {
+    throw new AIConfigError(
+      `Unknown AI_PROVIDER "${providerId}". Set AI_BASE_URL for custom OpenAI-compatible endpoints or choose a built-in provider.`,
+    );
+  }
+  const def = BUILT_IN_PROVIDERS[providerId];
+  if (def.apiKeyRequired && !options.apiKey) {
+    throw new AIConfigError(
+      `Missing API key for provider "${def.id}". Set AI_API_KEY or AI_API_KEY_${def.id.toUpperCase()} or pass apiKey.`,
+    );
+  }
+  return {
+    provider: def.id,
+    kind: def.kind,
+    baseURL: options.baseURL ?? def.baseURL,
+    apiKey: options.apiKey,
+    model: options.model ?? def.defaultModel,
+    embeddingModel: options.embeddingModel ?? def.defaultEmbeddingModel,
+    supportsEmbeddings: def.supportsEmbeddings,
+    isGateway: def.id === "vybebot",
+  };
+}
+
+export function resolveAIConfigs(
   options: CreateAIOptions = {},
   env: AIEnv = options.env ?? process.env,
-): ResolvedAIConfig {
+): ResolvedAIConfig[] {
   const explicitProvider = normalizeProviderName(options.provider);
   const envProvider = normalizeProviderName(env.AI_PROVIDER);
+  const envProvidersRaw = normalizeEnvValue(env.AI_PROVIDERS);
   const explicitApiKey = normalizeEnvValue(options.apiKey);
   const envApiKey = normalizeEnvValue(env.AI_API_KEY);
   const explicitBaseURL = normalizeEnvValue(options.baseURL);
@@ -140,6 +204,40 @@ export function resolveAIConfig(
   const gatewayModel = normalizeEnvValue(env.VYBEBOT_AI_MODEL);
 
   const wantsGatewayExplicitly = explicitProvider === "vybebot";
+
+  // 1. Multi-provider BYOK (AI_PROVIDERS=google,groq) when no explicit single provider/baseURL override is set.
+  if (
+    !wantsGatewayExplicitly &&
+    !explicitProvider &&
+    !explicitBaseURL &&
+    envProvidersRaw
+  ) {
+    const rawList = envProvidersRaw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (rawList.length > 0) {
+      const configs: ResolvedAIConfig[] = [];
+      for (const rawName of rawList) {
+        const providerId = normalizeProviderName(rawName)!;
+        const perProviderKey = getPerProviderEnvKey(env, rawName, providerId);
+        const apiKey =
+          explicitApiKey ??
+          perProviderKey ??
+          (rawList.length === 1 ? envApiKey : undefined);
+        configs.push(
+          resolveSingleProviderConfig(providerId, {
+            apiKey,
+            model: explicitModel ?? (rawList.length === 1 ? envModel : undefined),
+            embeddingModel: explicitEmbeddingModel,
+          }),
+        );
+      }
+      return configs;
+    }
+  }
+
+  // 2. Single-provider BYOK (explicit options or AI_PROVIDER / AI_API_KEY / AI_BASE_URL).
   const hasBYOKSignal =
     !wantsGatewayExplicitly &&
     Boolean(
@@ -154,25 +252,24 @@ export function resolveAIConfig(
   if (hasBYOKSignal) {
     const providerId = explicitProvider ?? envProvider;
     const baseURLOverride = explicitBaseURL ?? envBaseURL;
-    const apiKey = explicitApiKey ?? envApiKey;
+    const rawProviderName = options.provider ?? env.AI_PROVIDER ?? "";
+    const perProviderKey =
+      providerId && rawProviderName
+        ? getPerProviderEnvKey(env, rawProviderName, providerId)
+        : providerId
+          ? getPerProviderEnvKey(env, providerId, providerId)
+          : undefined;
+    const apiKey = explicitApiKey ?? perProviderKey ?? envApiKey;
 
     if (providerId && providerId in BUILT_IN_PROVIDERS) {
-      const def = BUILT_IN_PROVIDERS[providerId];
-      if (def.apiKeyRequired && !apiKey) {
-        throw new AIConfigError(
-          `Missing API key for provider "${def.id}". Set AI_API_KEY or pass apiKey.`,
-        );
-      }
-      return {
-        provider: def.id,
-        kind: def.kind,
-        baseURL: baseURLOverride ?? def.baseURL,
-        apiKey,
-        model: explicitModel ?? envModel ?? def.defaultModel,
-        embeddingModel: explicitEmbeddingModel ?? def.defaultEmbeddingModel,
-        supportsEmbeddings: def.supportsEmbeddings,
-        isGateway: false,
-      };
+      return [
+        resolveSingleProviderConfig(providerId, {
+          apiKey,
+          baseURL: baseURLOverride,
+          model: explicitModel ?? envModel,
+          embeddingModel: explicitEmbeddingModel,
+        }),
+      ];
     }
 
     if (baseURLOverride) {
@@ -182,16 +279,18 @@ export function resolveAIConfig(
           "Missing model for custom AI_BASE_URL provider. Set AI_MODEL or pass model.",
         );
       }
-      return {
-        provider: providerId ?? "custom",
-        kind: "openai-compatible",
-        baseURL: baseURLOverride,
-        apiKey,
-        model,
-        embeddingModel: explicitEmbeddingModel ?? model,
-        supportsEmbeddings: true,
-        isGateway: false,
-      };
+      return [
+        {
+          provider: providerId ?? "custom",
+          kind: "openai-compatible",
+          baseURL: baseURLOverride,
+          apiKey,
+          model,
+          embeddingModel: explicitEmbeddingModel ?? model,
+          supportsEmbeddings: true,
+          isGateway: false,
+        },
+      ];
     }
 
     if (providerId) {
@@ -205,26 +304,36 @@ export function resolveAIConfig(
     );
   }
 
+  // 3. VybeBot AI Gateway.
   const resolvedGatewayBaseURL = explicitBaseURL ?? gatewayBaseURL;
   const resolvedGatewayApiKey = explicitApiKey ?? gatewayApiKey;
 
   if (resolvedGatewayBaseURL && resolvedGatewayApiKey) {
     const def = BUILT_IN_PROVIDERS.vybebot;
-    return {
-      provider: "vybebot",
-      kind: def.kind,
-      baseURL: resolvedGatewayBaseURL,
-      apiKey: resolvedGatewayApiKey,
-      model: explicitModel ?? gatewayModel ?? def.defaultModel,
-      embeddingModel: explicitEmbeddingModel ?? def.defaultEmbeddingModel,
-      supportsEmbeddings: true,
-      isGateway: true,
-    };
+    return [
+      {
+        provider: "vybebot",
+        kind: def.kind,
+        baseURL: resolvedGatewayBaseURL,
+        apiKey: resolvedGatewayApiKey,
+        model: explicitModel ?? gatewayModel ?? def.defaultModel,
+        embeddingModel: explicitEmbeddingModel ?? def.defaultEmbeddingModel,
+        supportsEmbeddings: true,
+        isGateway: true,
+      },
+    ];
   }
 
   throw new AIConfigError(
     "AI is not configured. Link the VybeBot AI connector or set AI_API_KEY.",
   );
+}
+
+export function resolveAIConfig(
+  options: CreateAIOptions = {},
+  env: AIEnv = options.env ?? process.env,
+): ResolvedAIConfig {
+  return resolveAIConfigs(options, env)[0];
 }
 
 export function getAIConfig(options?: CreateAIOptions): PublicAIConfig {

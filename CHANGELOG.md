@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.1.0] - Unreleased
 
 ### Added
+- L0 `@vybebot/ai/models` (`vybe.model`, `vybe.embeddingModel`, `vybe.credentials`, `vybe.models` with 5-minute caching) and model fallback chains (`{ fallback }`).
+- `@vybebot/ai/core` re-exporting supported `ai` (`~7.1.5`) functions and types (`generateText`, `streamText`, `Output`, `ToolLoopAgent`, `wrapLanguageModel`, etc.).
+- Multi-provider BYOK support via `AI_PROVIDERS=google,groq` with per-provider keys (`AI_API_KEY_GOOGLE`, `AI_API_KEY_GROQ`) and `smartModel` / `visionModel` provider defaults.
 - `AIErrorReason` (`reason` property on `AIError`), `AIRequestError`, `aiErrorMessage(error, { locale, audience })` (12 locales, `member` and `owner` audiences), and `setAIErrorHandler` / `onError` client option with rate-limited default logging.
 - `X-VybeBot-SDK` header sent on all VybeBot gateway requests.
 - One-time warning when `PERSISTENT_DATA_DIR` is unset and conversation memory falls back to RAM.
