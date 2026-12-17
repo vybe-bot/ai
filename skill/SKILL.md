@@ -27,27 +27,15 @@ description: Build AI features, chatbots, auto-replies, summaries, moderation, k
 
 | User wants | Read reference |
 | --- | --- |
-| Gateway connector, credits, spend caps, deploy flow | `references/setup/gateway.md` |
-| BYOK keys (`AI_PROVIDER`, `AI_PROVIDERS` failover) | `references/setup/byok.md` |
-| Single AI chat channel (`/ai setup` + mentions elsewhere) | `references/recipes/ai-channel.md` |
-| Auto-reply in ticket channels + staff pause + Call Staff button | `references/recipes/ticket-support.md` |
-| Server-aware Q&A with `/ask teach\|forget\|list` + server tools | `references/recipes/server-helper.md` |
-| AI moderation with approval buttons for kick/timeout/ban | `references/recipes/moderator.md` |
-| Companion/persona bot remembering user profiles | `references/recipes/persona.md` |
-| Custom assistant config, hooks, limits, outage handling | `references/assistant/create-assistant.md` |
-| Discord adapter (`attach`, `replyTo`, slash, approval buttons) | `references/assistant/discord-adapter.md` |
-| Telegram grammY adapter (`attach`, `replyTo`, inline approvals) | `references/assistant/telegram-adapter.md` |
-| Thread/user memory v2, compaction, profiles, `sqliteStore` | `references/building-blocks/memory.md` |
-| Local knowledge base / RAG (`createKnowledge`, BM25, hybrid) | `references/building-blocks/knowledge.md` |
-| Zod/Standard Schema tools, `needsApproval`, Discord/TG tools | `references/building-blocks/tools-and-approvals.md` |
-| Guards (`promptInjection`, `redactSecrets`, `scrubSystemPrompt`, `moderation`) | `references/building-blocks/guards.md` |
-| Cooldowns, daily request/token budgets, `ai.credits()` | `references/building-blocks/limits-and-budget.md` |
-| Message splitting, `streamToMessage`, `typing` | `references/building-blocks/streaming-and-io.md` |
-| L1 `chat`, `stream`, `text`, `embed`, `run`, `ModelMessage` | `references/primitives/chat-stream-run.md` |
-| Structured `ai.object` & `ai.classify` | `references/primitives/object-and-classify.md` |
-| L0 `vybe.model`, fallback chains, `@vybebot/ai/core` | `references/low-level/models-and-core.md` |
-| Error reasons, locales, troubleshooting | `references/errors-and-troubleshooting.md` |
-| Upgrading 1.0 bots to 1.1 | `references/migrating-from-1.0.md` |
+| Gateway connector, credits, spend caps, BYOK (`AI_PROVIDER`, `AI_PROVIDERS`) | `references/setup.md` |
+| Ready-made bot features (`aiChannel`, `ticketSupport`, `serverHelper`, `moderator`, `persona`) | `references/recipes.md` |
+| Custom assistant config, hooks, limits, approval persistence & outage handling | `references/assistant.md` |
+| Discord & Telegram adapters (`attach`, `replyTo`, slash, safe approval buttons) | `references/adapters.md` |
+| Thread/user memory v2, compaction, profiles, `sqliteStore`, RAG / `createKnowledge` | `references/memory-and-knowledge.md` |
+| Zod/Standard Schema tools, `needsApproval`, Discord/TG tools, `streamToMessage`, `typing` | `references/tools-and-io.md` |
+| Guards (`promptInjection`, `redactSecrets`, `scrubSystemPrompt`, `moderation`), `cooldown`, `budget` | `references/safety-and-limits.md` |
+| L1 `chat`/`stream`/`run`/`object`/`classify`, L0 `vybe.model`, fallback, `@vybebot/ai/core` | `references/primitives.md` |
+| Error reasons, locales, `getProjectAiStatus`, upgrading 1.0 bots to 1.1 | `references/troubleshooting.md` |
 | Complete exported TypeScript signatures | `references/api-reference.md` |
 
 ## Canonical example
@@ -69,7 +57,7 @@ const client = new Client({
 
 const assistant = createAssistant({
   persona: "Friendly, concise server helper.",
-  model: { tier: "smart", fallback: ["fast"] },
+  model: "fast",
   store: sqliteStore(),
   memory: { scope: "channel", window: 30, compact: true, profile: true },
   guards: ["promptInjection", "scrubSystemPrompt"],
