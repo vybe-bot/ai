@@ -92,6 +92,21 @@ try {
       assert.equal(typeof defineTool, "function");
       import { vybe, createVybeModels } from "@vybebot/ai/models";
       import { generateText, streamText, Output, ToolLoopAgent, wrapLanguageModel } from "@vybebot/ai/core";
+      import { createAssistant } from "@vybebot/ai/assistant";
+      import { discord } from "@vybebot/ai/discord";
+      import { telegram } from "@vybebot/ai/telegram";
+      import { recipes } from "@vybebot/ai/recipes";
+
+      assert.equal(typeof createAssistant, "function");
+      assert.equal(typeof discord.attach, "function");
+      assert.equal(typeof discord.replyTo, "function");
+      assert.equal(typeof telegram.attach, "function");
+      assert.equal(typeof telegram.replyTo, "function");
+      assert.equal(typeof recipes.aiChannel, "function");
+      assert.equal(typeof recipes.ticketSupport, "function");
+      assert.equal(typeof recipes.serverHelper, "function");
+      assert.equal(typeof recipes.moderator, "function");
+      assert.equal(typeof recipes.persona, "function");
 
       assert.equal(typeof vybe.model, "function");
       assert.equal(typeof createVybeModels, "function");
@@ -163,11 +178,19 @@ try {
       const { ai, createAI, splitMessage, isAIUnavailable } = require("@vybebot/ai");
       const { vybe } = require("@vybebot/ai/models");
       const { generateText } = require("@vybebot/ai/core");
+      const { createAssistant } = require("@vybebot/ai/assistant");
+      const { discord } = require("@vybebot/ai/discord");
+      const { telegram } = require("@vybebot/ai/telegram");
+      const { recipes } = require("@vybebot/ai/recipes");
       assert.equal(typeof ai.chat, "function");
       assert.equal(typeof createAI, "function");
       assert.equal(typeof isAIUnavailable, "function");
       assert.equal(typeof vybe.model, "function");
       assert.equal(typeof generateText, "function");
+      assert.equal(typeof createAssistant, "function");
+      assert.equal(typeof discord.attach, "function");
+      assert.equal(typeof telegram.attach, "function");
+      assert.equal(typeof recipes.aiChannel, "function");
       assert.deepEqual(splitMessage("hello", "telegram"), ["hello"]);
       `,
     ],
