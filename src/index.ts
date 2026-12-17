@@ -5,10 +5,13 @@ export {
   AIAuthError,
   AIConfigError,
   AIError,
+  aiErrorMessage,
   AIInsufficientCreditsError,
   AIRateLimitError,
+  AIRequestError,
   AIUpstreamError,
   isAIUnavailable,
+  setAIErrorHandler,
 } from "./errors.js";
 export { createMemory } from "./memory.js";
 export { BUILT_IN_PROVIDERS, getAIConfig } from "./providers.js";
@@ -22,6 +25,10 @@ export type {
   AICooldownOptions,
   AIEmbedOptions,
   AIEnv,
+  AIErrorHandler,
+  AIErrorMessageAudience,
+  AIErrorMessageOptions,
+  AIErrorReason,
   AIExecutableToolDefinition,
   AIJsonOption,
   AIMemory,

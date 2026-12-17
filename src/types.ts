@@ -50,6 +50,35 @@ export interface PublicAIConfig {
   readonly provider: string;
 }
 
+export type AIErrorReason =
+  | "insufficient_credits"
+  | "spend_cap_reached"
+  | "rate_limited"
+  | "auth"
+  | "model_unavailable"
+  | "not_configured"
+  | "bad_request"
+  | "upstream"
+  | "network"
+  | "aborted";
+
+export type AIErrorHandler = (
+  error: Error & {
+    readonly reason: AIErrorReason;
+    readonly code?: string;
+    readonly status?: number;
+    readonly requestId?: string;
+  },
+  context?: { readonly model?: string },
+) => void;
+
+export type AIErrorMessageAudience = "member" | "owner";
+
+export interface AIErrorMessageOptions {
+  readonly locale?: string;
+  readonly audience?: AIErrorMessageAudience;
+}
+
 export interface CreateAIOptions {
   readonly provider?: AIProviderName;
   readonly baseURL?: string;
@@ -60,6 +89,7 @@ export interface CreateAIOptions {
   readonly headers?: Record<string, string>;
   readonly env?: AIEnv;
   readonly persistentDataDir?: string;
+  readonly onError?: AIErrorHandler | false;
 }
 
 export type AIContentPart =

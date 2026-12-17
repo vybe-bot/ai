@@ -51,12 +51,16 @@ try {
         createAI,
         getAIConfig,
         isAIUnavailable,
+        aiErrorMessage,
         AI_UNAVAILABLE_MESSAGE,
         AIConfigError,
+        AIRequestError,
       } from "@vybebot/ai";
 
       assert.match(AI_UNAVAILABLE_MESSAGE, /AI is unavailable right now/i);
-      assert.equal(isAIUnavailable(new AIConfigError("missing")), true);
+      assert.equal(isAIUnavailable(new AIConfigError("missing")), false);
+      assert.equal(isAIUnavailable(new AIRequestError("bad")), false);
+      assert.match(aiErrorMessage(new AIConfigError("missing"), { audience: "owner" }), /not configured/i);
       assert.deepEqual(ai.split("hello world", "discord"), ["hello world"]);
       assert.equal(ai.cooldown.allow("u1", { perMinute: 2 }), true);
 

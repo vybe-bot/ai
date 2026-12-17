@@ -13,10 +13,17 @@ import {
   type ToolSet,
 } from "ai";
 import { createCooldown } from "./cooldown.js";
-import { AIConfigError, mapAISDKError } from "./errors.js";
+import {
+  AIConfigError,
+  defaultAIErrorHandler,
+  getGlobalAIErrorHandler,
+  mapAISDKError,
+  type AIError,
+} from "./errors.js";
 import { createMemory } from "./memory.js";
 import { createProviderModelFactory, resolveAIConfig } from "./providers.js";
 import { splitMessage } from "./split.js";
+import { SDK_VERSION } from "./version.js";
 import type {
   AIChatOptions,
   AIChatResult,
@@ -186,6 +193,30 @@ function buildOutputOption(json: AIJsonOption | undefined) {
   });
 }
 
+function hoistSystemMessages(
+  messages: readonly AIMessage[],
+  explicitSystem: string | undefined,
+): { system: string | undefined; messages: AIMessage[] } {
+  const systemParts: string[] = [];
+  const filtered: AIMessage[] = [];
+  for (const msg of messages) {
+    if (msg.role === "system") {
+      if (msg.content) {
+        systemParts.push(msg.content);
+      }
+    } else {
+      filtered.push(msg);
+    }
+  }
+  if (explicitSystem) {
+    systemParts.push(explicitSystem);
+  }
+  return {
+    system: systemParts.length > 0 ? systemParts.join("\n\n") : explicitSystem,
+    messages: filtered,
+  };
+}
+
 function buildCallHeaders(
   config: ResolvedAIConfig,
   baseHeaders?: Record<string, string>,
@@ -195,8 +226,13 @@ function buildCallHeaders(
     ...baseHeaders,
     ...callHeaders,
   };
-  if (config.isGateway && !hasHeader(merged, "Idempotency-Key")) {
-    merged["Idempotency-Key"] = randomUUID();
+  if (config.isGateway) {
+    if (!hasHeader(merged, "Idempotency-Key")) {
+      merged["Idempotency-Key"] = randomUUID();
+    }
+    if (!hasHeader(merged, "X-VybeBot-SDK")) {
+      merged["X-VybeBot-SDK"] = `@vybebot/ai/${SDK_VERSION}`;
+    }
   }
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
@@ -220,20 +256,33 @@ function createAIClientInternal(
     return resolveAIConfig(options);
   }
 
+  function notifyError(error: AIError, model?: string): void {
+    const handler =
+      options.onError !== undefined
+        ? options.onError
+        : lazyResolve
+          ? (getGlobalAIErrorHandler() ?? defaultAIErrorHandler)
+          : defaultAIErrorHandler;
+    if (handler === false) return;
+    handler(error, model ? { model } : undefined);
+  }
+
   const cooldown = createCooldown();
 
   async function chat(callOptions: AIChatOptions): Promise<AIChatResult> {
-    const config = getResolvedConfig();
-    const factory = createProviderModelFactory(config, options.headers);
-    const modelId = callOptions.model ?? config.model;
-    const headers = buildCallHeaders(config, options.headers, callOptions.headers);
-    const output = buildOutputOption(callOptions.json);
-
+    let modelId: string | undefined = callOptions.model;
     try {
+      const config = getResolvedConfig();
+      const factory = createProviderModelFactory(config, options.headers);
+      modelId = callOptions.model ?? config.model;
+      const headers = buildCallHeaders(config, options.headers, callOptions.headers);
+      const output = buildOutputOption(callOptions.json);
+      const hoisted = hoistSystemMessages(callOptions.messages, callOptions.system);
+
       const result = await generateText({
         model: factory.languageModel(modelId),
-        messages: convertMessages(callOptions.messages),
-        system: callOptions.system,
+        messages: convertMessages(hoisted.messages),
+        system: hoisted.system,
         tools: convertTools(callOptions.tools, false),
         ...(output ? { output } : {}),
         maxOutputTokens: callOptions.maxTokens,
@@ -253,7 +302,9 @@ function createAIClientInternal(
         raw: result.response,
       };
     } catch (error) {
-      throw mapAISDKError(error);
+      const mapped = mapAISDKError(error);
+      notifyError(mapped, modelId);
+      throw mapped;
     }
   }
 
@@ -263,12 +314,23 @@ function createAIClientInternal(
     const modelId = callOptions.model ?? config.model;
     const headers = buildCallHeaders(config, options.headers, callOptions.headers);
     const output = buildOutputOption(callOptions.json);
+    const hoisted = hoistSystemMessages(callOptions.messages, callOptions.system);
 
     let streamError: unknown;
+    let notified = false;
+    const mapAndNotify = (err: unknown): AIError => {
+      const mapped = mapAISDKError(err);
+      if (!notified) {
+        notified = true;
+        notifyError(mapped, modelId);
+      }
+      return mapped;
+    };
+
     const result = streamText({
       model: factory.languageModel(modelId),
-      messages: convertMessages(callOptions.messages),
-      system: callOptions.system,
+      messages: convertMessages(hoisted.messages),
+      system: hoisted.system,
       tools: convertTools(callOptions.tools, false),
       ...(output ? { output } : {}),
       maxOutputTokens: callOptions.maxTokens,
@@ -280,12 +342,13 @@ function createAIClientInternal(
       headers,
       onError({ error }) {
         streamError = error;
+        mapAndNotify(error);
       },
     });
 
     const wrapPromise = <T>(p: PromiseLike<T>): Promise<T> =>
       Promise.resolve(p).catch((error) => {
-        throw mapAISDKError(streamError ?? error);
+        throw mapAndNotify(streamError ?? error);
       });
 
     return {
@@ -295,10 +358,10 @@ function createAIClientInternal(
             yield chunk;
           }
           if (streamError !== undefined) {
-            throw mapAISDKError(streamError);
+            throw mapAndNotify(streamError);
           }
         } catch (error) {
-          throw mapAISDKError(streamError ?? error);
+          throw mapAndNotify(streamError ?? error);
         }
       },
       get text() {
@@ -336,27 +399,28 @@ function createAIClientInternal(
     input: string | readonly string[],
     callOptions: AIEmbedOptions = {},
   ): Promise<number[] | number[][]> {
-    const config = getResolvedConfig();
-    if (!config.supportsEmbeddings) {
-      throw new AIConfigError(
-        `Provider "${config.provider}" does not support embeddings.`,
-      );
-    }
-
-    const modelId = callOptions.model ?? config.embeddingModel;
-    if (!modelId) {
-      throw new AIConfigError(
-        `No embedding model configured for provider "${config.provider}". Pass model in embed() options.`,
-      );
-    }
-
-    const factory = createProviderModelFactory(config, options.headers);
-    const embeddingModel = factory.embeddingModel(modelId);
-    const headers = buildCallHeaders(config, options.headers, callOptions.headers);
-    const maxRetries =
-      callOptions.maxRetries ?? options.maxRetries ?? DEFAULT_MAX_RETRIES;
-
+    let modelId: string | undefined = callOptions.model;
     try {
+      const config = getResolvedConfig();
+      if (!config.supportsEmbeddings) {
+        throw new AIConfigError(
+          `Provider "${config.provider}" does not support embeddings.`,
+        );
+      }
+
+      modelId = callOptions.model ?? config.embeddingModel;
+      if (!modelId) {
+        throw new AIConfigError(
+          `No embedding model configured for provider "${config.provider}". Pass model in embed() options.`,
+        );
+      }
+
+      const factory = createProviderModelFactory(config, options.headers);
+      const embeddingModel = factory.embeddingModel(modelId);
+      const headers = buildCallHeaders(config, options.headers, callOptions.headers);
+      const maxRetries =
+        callOptions.maxRetries ?? options.maxRetries ?? DEFAULT_MAX_RETRIES;
+
       if (typeof input === "string") {
         const res = await embed({
           model: embeddingModel,
@@ -381,27 +445,34 @@ function createAIClientInternal(
       });
       return res.embeddings;
     } catch (error) {
-      throw mapAISDKError(error);
+      const mapped = mapAISDKError(error);
+      notifyError(mapped, modelId);
+      throw mapped;
     }
   }
 
   async function run(callOptions: AIRunOptions): Promise<AIRunResult> {
-    const config = getResolvedConfig();
-    const factory = createProviderModelFactory(config, options.headers);
-    const modelId = callOptions.model ?? config.model;
-    const baseStepHeaders: Record<string, string> = {
-      ...options.headers,
-      ...callOptions.headers,
-    };
-    const explicitIdempotencyKey = hasHeader(baseStepHeaders, "Idempotency-Key");
-    const maxSteps = Math.max(1, callOptions.maxSteps ?? DEFAULT_MAX_STEPS);
-    const output = buildOutputOption(callOptions.json);
-
+    let modelId: string | undefined = callOptions.model;
     try {
+      const config = getResolvedConfig();
+      const factory = createProviderModelFactory(config, options.headers);
+      modelId = callOptions.model ?? config.model;
+      const baseStepHeaders: Record<string, string> = {
+        ...options.headers,
+        ...callOptions.headers,
+      };
+      if (config.isGateway && !hasHeader(baseStepHeaders, "X-VybeBot-SDK")) {
+        baseStepHeaders["X-VybeBot-SDK"] = `@vybebot/ai/${SDK_VERSION}`;
+      }
+      const explicitIdempotencyKey = hasHeader(baseStepHeaders, "Idempotency-Key");
+      const maxSteps = Math.max(1, callOptions.maxSteps ?? DEFAULT_MAX_STEPS);
+      const output = buildOutputOption(callOptions.json);
+      const hoisted = hoistSystemMessages(callOptions.messages, callOptions.system);
+
       const result = await generateText({
         model: factory.languageModel(modelId),
-        messages: convertMessages(callOptions.messages),
-        system: callOptions.system,
+        messages: convertMessages(hoisted.messages),
+        system: hoisted.system,
         tools: convertTools(callOptions.tools, true),
         stopWhen: stepCountIs(maxSteps),
         ...(config.isGateway && !explicitIdempotencyKey
@@ -410,7 +481,7 @@ function createAIClientInternal(
                 model: createProviderModelFactory(config, {
                   ...baseStepHeaders,
                   "Idempotency-Key": randomUUID(),
-                }).languageModel(modelId),
+                }).languageModel(modelId!),
               }),
             }
           : {}),
@@ -444,7 +515,9 @@ function createAIClientInternal(
         finishReason: result.finishReason,
       };
     } catch (error) {
-      throw mapAISDKError(error);
+      const mapped = mapAISDKError(error);
+      notifyError(mapped, modelId);
+      throw mapped;
     }
   }
 

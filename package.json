@@ -30,7 +30,7 @@
   "scripts": {
     "test": "vitest run src",
     "typecheck": "tsc --noEmit",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "node scripts/gen-version.mjs && tsc -p tsconfig.build.json",
     "prepack": "npm run build",
     "test:pack": "node test/packed-consumer.mjs"
   },
