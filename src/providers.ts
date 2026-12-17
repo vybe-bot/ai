@@ -69,7 +69,7 @@ export const BUILT_IN_PROVIDERS: Readonly<Record<string, AIProviderDefinition>> 
     baseURL: "https://api.groq.com/openai/v1",
     defaultModel: "llama-3.3-70b-versatile",
     smartModel: "llama-3.3-70b-versatile",
-    visionModel: "llama-3.2-90b-vision-preview",
+    visionModel: "meta-llama/llama-4-scout-17b-16e-instruct",
     supportsEmbeddings: false,
     apiKeyRequired: true,
   },
@@ -109,7 +109,7 @@ export const BUILT_IN_PROVIDERS: Readonly<Record<string, AIProviderDefinition>> 
     baseURL: "https://api.together.xyz/v1",
     defaultModel: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
     smartModel: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
-    visionModel: "meta-llama/Llama-3.2-11B-Vision-Instruct-Turbo",
+    visionModel: "Qwen/Qwen2.5-VL-72B-Instruct",
     defaultEmbeddingModel: "togethercomputer/m2-bert-80M-8k-retrieval",
     supportsEmbeddings: true,
     apiKeyRequired: true,
@@ -159,6 +159,7 @@ function resolveSingleProviderConfig(
     readonly baseURL?: string;
     readonly model?: string;
     readonly embeddingModel?: string;
+    readonly isSecondary?: boolean;
   },
 ): ResolvedAIConfig {
   if (!(providerId in BUILT_IN_PROVIDERS)) {
@@ -169,7 +170,9 @@ function resolveSingleProviderConfig(
   const def = BUILT_IN_PROVIDERS[providerId];
   if (def.apiKeyRequired && !options.apiKey) {
     throw new AIConfigError(
-      `Missing API key for provider "${def.id}". Set AI_API_KEY or AI_API_KEY_${def.id.toUpperCase()} or pass apiKey.`,
+      options.isSecondary
+        ? `Missing API key for provider "${def.id}". Set AI_API_KEY_${def.id.toUpperCase()}.`
+        : `Missing API key for provider "${def.id}". Set AI_API_KEY or AI_API_KEY_${def.id.toUpperCase()} or pass apiKey.`,
     );
   }
   return {
@@ -218,18 +221,20 @@ export function resolveAIConfigs(
       .filter(Boolean);
     if (rawList.length > 0) {
       const configs: ResolvedAIConfig[] = [];
-      for (const rawName of rawList) {
+      for (let index = 0; index < rawList.length; index++) {
+        const rawName = rawList[index];
         const providerId = normalizeProviderName(rawName)!;
         const perProviderKey = getPerProviderEnvKey(env, rawName, providerId);
         const apiKey =
-          explicitApiKey ??
           perProviderKey ??
+          (index === 0 ? explicitApiKey : undefined) ??
           (rawList.length === 1 ? envApiKey : undefined);
         configs.push(
           resolveSingleProviderConfig(providerId, {
             apiKey,
             model: explicitModel ?? (rawList.length === 1 ? envModel : undefined),
             embeddingModel: explicitEmbeddingModel,
+            isSecondary: rawList.length > 1 && index > 0,
           }),
         );
       }

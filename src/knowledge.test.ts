@@ -463,6 +463,87 @@ describe("keyword-only fallback and maxBytes enforcement", () => {
 
     expect(await kb.count()).toBe(1);
   });
+
+  it.each([
+    { name: "sqlite", makeStore: () => createTestSqliteStore().store },
+    { name: "memory", makeStore: () => createTestMemoryStore() },
+  ])(
+    "evaluates maxBytes using net size when replacing an existing document ($name)",
+    async ({ makeStore }) => {
+      const store = makeStore();
+      const kb = createKnowledge({
+        store,
+        namespace: "replace-bytes-ns",
+        embeddings: false,
+        maxBytes: 100,
+      });
+
+      await kb.add({
+        id: "doc-1",
+        title: "T",
+        text: "A".repeat(70),
+      });
+
+      // Old (71B) + New (81B) = 152B > 100B, but net size is 81B <= 100B.
+      await expect(
+        kb.add({
+          id: "doc-1",
+          title: "T",
+          text: "B".repeat(80),
+        }),
+      ).resolves.toBe("doc-1");
+      expect(await kb.count()).toBe(1);
+
+      // Replacing with a payload whose net size exceeds maxBytes still throws.
+      await expect(
+        kb.add({
+          id: "doc-1",
+          title: "T",
+          text: "C".repeat(100),
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof AIRequestError &&
+          err.reason === "bad_request" &&
+          err.code === "knowledge_size_limit",
+      );
+    },
+  );
+
+  it.each([
+    { name: "sqlite", makeStore: () => createTestSqliteStore().store },
+    { name: "memory", makeStore: () => createTestMemoryStore() },
+  ])(
+    "finds filtered documents even when >200 non-matching chunks rank higher in BM25 ($name)",
+    async ({ makeStore }) => {
+      const store = makeStore();
+      const kb = createKnowledge({
+        store,
+        namespace: "filter-over-200-ns",
+        embeddings: false,
+      });
+
+      const noiseDocs = Array.from({ length: 210 }, (_, idx) => ({
+        id: `noise-${idx}`,
+        text: `targetkeyword targetkeyword targetkeyword item ${idx}`,
+        metadata: { category: "noise" },
+      }));
+      await kb.addMany(noiseDocs);
+
+      await kb.add({
+        id: "matching-doc",
+        text: "filler words padding one two three four five six seven eight targetkeyword",
+        metadata: { category: "signal" },
+      });
+
+      const hits = await kb.search("targetkeyword", {
+        topK: 5,
+        filter: { category: "signal" },
+      });
+      expect(hits).toHaveLength(1);
+      expect(hits[0].docId).toBe("matching-doc");
+    },
+  );
 });
 
 describe("asTool integration with ai.run", () => {

@@ -201,9 +201,12 @@ function trimWithTokenBudget(
   while (body.length > 1 && countTotal(body) > maxTokens) {
     body.shift();
     // Never leave orphaned tool results at the start after shifting an assistant tool-call message.
-    while (body.length > 1 && body[0].role === "tool") {
+    while (body.length > 0 && body[0].role === "tool") {
       body.shift();
     }
+  }
+  while (body.length > 0 && body[0].role === "tool") {
+    body.shift();
   }
 
   if (summary && countTotal(body) <= maxTokens) {
@@ -256,35 +259,82 @@ export function createMemoryV2(options: AIMemoryV2Options): AIMemoryV2 {
 
   async function compactIfNeeded(): Promise<void> {
     if (!compactOpts) return;
-    await withThreadLock(options.thread, async () => {
+
+    const plan = await withThreadLock(options.thread, async () => {
       const all = await store.messages.load(options.thread);
       const nonSummary = all.filter((m) => !m.isSummary);
       if (nonSummary.length <= windowSize * 2) {
-        return;
+        return null;
       }
 
-      const keepCount = Math.max(1, Math.min(compactOpts.keep ?? windowSize, nonSummary.length - 1));
+      const keepCount = Math.max(
+        1,
+        Math.min(compactOpts.keep ?? windowSize, nonSummary.length - 1),
+      );
       const splitIndex = all.length - keepCount;
       const toSummarizeRows = all.slice(0, splitIndex);
       const toKeepRows = all.slice(splitIndex);
 
-      if (toSummarizeRows.length === 0) return;
+      if (toSummarizeRows.length === 0) return null;
 
-      const summaryText = await summarizeMessages(
-        toSummarizeRows.map((r) => r.message),
-      );
-      if (!summaryText) return;
-
-      const summaryRow: StoredMessage = {
-        message: {
-          role: "system",
-          content: `Summary of earlier conversation:\n${summaryText}`,
-        },
-        isSummary: true,
-        createdAt: Date.now(),
+      return {
+        toSummarizeRows,
+        toKeepRows,
+        snapshotIds: all.map((r) => r.id),
+        snapshotLastId: all[all.length - 1]?.id,
+        snapshotCount: all.length,
       };
+    });
 
-      await store.messages.replace(options.thread, [summaryRow, ...toKeepRows]);
+    if (!plan) return;
+
+    const summaryText = await summarizeMessages(
+      plan.toSummarizeRows.map((r) => r.message),
+    );
+    if (!summaryText) return;
+
+    const summaryRow: StoredMessage = {
+      message: {
+        role: "system",
+        content: `Summary of earlier conversation:\n${summaryText}`,
+      },
+      isSummary: true,
+      createdAt: Date.now(),
+    };
+
+    await withThreadLock(options.thread, async () => {
+      const current = await store.messages.load(options.thread);
+      if (current.length === 0) {
+        return;
+      }
+
+      const prefixMatches =
+        current.length >= plan.snapshotCount &&
+        plan.snapshotIds.every((id, idx) =>
+          id !== undefined ? current[idx]?.id === id : true,
+        );
+
+      if (
+        !prefixMatches &&
+        plan.snapshotLastId !== undefined &&
+        !current.some((r) => r.id === plan.snapshotLastId)
+      ) {
+        return;
+      }
+
+      const newlyAppended = prefixMatches
+        ? current.slice(plan.snapshotCount)
+        : plan.snapshotLastId !== undefined
+          ? current.filter(
+              (r) => r.id !== undefined && r.id > plan.snapshotLastId!,
+            )
+          : [];
+
+      await store.messages.replace(options.thread, [
+        summaryRow,
+        ...plan.toKeepRows,
+        ...newlyAppended,
+      ]);
     });
   }
 
@@ -353,15 +403,11 @@ export function createMemoryV2(options: AIMemoryV2Options): AIMemoryV2 {
       await store.messages.append(options.thread, stored);
 
       if (compactOpts) {
-        const all = await store.messages.load(options.thread);
-        const nonSummaryCount = all.filter((m) => !m.isSummary).length;
-        if (nonSummaryCount > windowSize * 2) {
-          pendingCompaction = pendingCompaction
-            .then(() => compactIfNeeded())
-            .catch(() => {
-              // Background compaction errors must never break message delivery.
-            });
-        }
+        pendingCompaction = pendingCompaction
+          .then(() => compactIfNeeded())
+          .catch(() => {
+            // Background compaction errors must never break message delivery.
+          });
       }
     },
 

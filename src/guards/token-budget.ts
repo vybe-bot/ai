@@ -71,7 +71,25 @@ function trimPromptToBudget(
       nextPrompt.push(prompt[i]);
     }
   }
-  return nextPrompt;
+
+  // Drop orphaned role: "tool" messages whose preceding assistant tool-call was trimmed.
+  const sanitized: LanguageModelV4Message[] = [];
+  let canKeepTool = false;
+  for (const msg of nextPrompt) {
+    if (msg.role === "system") {
+      sanitized.push(msg);
+      continue;
+    }
+    if (msg.role === "tool") {
+      if (canKeepTool) {
+        sanitized.push(msg);
+      }
+      continue;
+    }
+    canKeepTool = msg.role === "assistant";
+    sanitized.push(msg);
+  }
+  return sanitized;
 }
 
 export function tokenBudget(

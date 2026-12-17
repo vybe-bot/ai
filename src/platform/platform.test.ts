@@ -56,7 +56,9 @@ function createFakeGuild(): {
     type: 0,
     topic: "General chat",
     position: 1,
-    permissionsFor: () => ({ has: (perm) => perm === "ViewChannel" }),
+    permissionsFor: () => ({
+      has: (perm) => perm === "ViewChannel" || perm === "ReadMessageHistory",
+    }),
     messages: {
       fetch: async (opts) => makeMessages(opts?.limit ?? 20),
     },
@@ -68,7 +70,9 @@ function createFakeGuild(): {
     type: 0,
     position: 2,
     permissionsFor: (m) => ({
-      has: (perm) => perm === "ViewChannel" && m.id === adminMember.id,
+      has: (perm) =>
+        (perm === "ViewChannel" || perm === "ReadMessageHistory") &&
+        m.id === adminMember.id,
     }),
     messages: {
       fetch: async (opts) => makeMessages(opts?.limit ?? 20),
@@ -147,6 +151,76 @@ describe("discordTools and discordSnapshot", () => {
       limit: 200,
     });
     expect(clamped.messages).toHaveLength(50);
+  });
+
+  it("denies recent_messages when ViewChannel is granted but ReadMessageHistory is missing", async () => {
+    const { regularMember } = createFakeGuild();
+    const viewOnlyChannel: DiscordChannelLike = {
+      id: "c-view",
+      name: "announcements",
+      type: 0,
+      permissionsFor: () => ({ has: (perm) => perm === "ViewChannel" }),
+      messages: {
+        fetch: async () => [{ id: "m1", content: "Secret history" }],
+      },
+    };
+    const bitfieldViewOnlyChannel: DiscordChannelLike = {
+      id: "c-bits",
+      name: "bits-only",
+      type: 0,
+      permissionsFor: () => 1n << 10n,
+      messages: {
+        fetch: async () => [{ id: "m2", content: "Secret bitfield history" }],
+      },
+    };
+    const readableBitfieldChannel: DiscordChannelLike = {
+      id: "c-ok",
+      name: "readable",
+      type: 0,
+      permissionsFor: () => (1n << 10n) | (1n << 16n),
+      messages: {
+        fetch: async () => [{ id: "m3", content: "Allowed message" }],
+      },
+    };
+    const noPermsFnChannel: DiscordChannelLike = {
+      id: "c-noperms",
+      name: "noperms",
+      type: 0,
+      messages: {
+        fetch: async () => [{ id: "m4", content: "Should deny" }],
+      },
+    };
+
+    const customGuild: DiscordGuildLike = {
+      id: "g-perm",
+      name: "Perm Guild",
+      channels: {
+        cache: new Map([
+          [viewOnlyChannel.id, viewOnlyChannel],
+          [bitfieldViewOnlyChannel.id, bitfieldViewOnlyChannel],
+          [readableBitfieldChannel.id, readableBitfieldChannel],
+          [noPermsFnChannel.id, noPermsFnChannel],
+        ]),
+      },
+    };
+
+    const tools = discordTools(customGuild, { member: regularMember });
+    expect(await tools.recent_messages.execute({ channelId: "c-view" })).toMatchObject({
+      messages: [],
+      error: "Access denied for this channel.",
+    });
+    expect(await tools.recent_messages.execute({ channelId: "c-bits" })).toMatchObject({
+      messages: [],
+      error: "Access denied for this channel.",
+    });
+    expect(await tools.recent_messages.execute({ channelId: "c-noperms" })).toMatchObject({
+      messages: [],
+      error: "Access denied for this channel.",
+    });
+
+    const allowed = await tools.recent_messages.execute({ channelId: "c-ok" });
+    expect(allowed.messages).toHaveLength(1);
+    expect(allowed.messages[0].content).toBe("Allowed message");
   });
 
   it("supports list_roles, get_member, server_info, allow filter, and discordSnapshot", async () => {

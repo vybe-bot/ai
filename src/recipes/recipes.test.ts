@@ -330,15 +330,26 @@ describe("L4 recipes", () => {
     });
     expect(listReplies[0].content).toContain("Apps");
 
-    // Verify discordTools are attached for guild context
-    const ctxTools = await recipe.assistant.tools({
+    // Verify discordTools are attached for guild context: messages omitted without member, included with member
+    const ctxToolsWithoutMember = await recipe.assistant.tools({
       thread: "c-1",
       guildId: "g-1",
       user: { id: "u-1" },
       context: { guild },
     });
-    expect(Object.keys(ctxTools)).toContain("list_channels");
-    expect(Object.keys(ctxTools)).toContain("search_knowledge");
+    expect(Object.keys(ctxToolsWithoutMember)).toContain("list_channels");
+    expect(Object.keys(ctxToolsWithoutMember)).toContain("search_knowledge");
+    expect(Object.keys(ctxToolsWithoutMember)).not.toContain("recent_messages");
+
+    const ctxToolsWithMember = await recipe.assistant.tools({
+      thread: "c-1",
+      guildId: "g-1",
+      user: { id: "u-1" },
+      context: { guild, member: { id: "u-1" } },
+    });
+    expect(Object.keys(ctxToolsWithMember)).toContain("recent_messages");
+    const deniedNoPerms = await ctxToolsWithMember.recent_messages.execute({ channelId: "c-1" });
+    expect(deniedNoPerms).toMatchObject({ messages: [], error: "Access denied for this channel." });
 
     // Ask question
     const askReplies: any[] = [];
@@ -516,5 +527,78 @@ describe("L4 recipes", () => {
     });
     expect(guildReplies[0]).toBe("How about some matcha?");
     expect(systemInNewChannel).toContain("favoriteDrink: matcha");
+  });
+
+  it("moderator handles chained pending approvals by minting follow-up approval buttons", async () => {
+    const store = memoryStore();
+    const client = createAI({ provider: "openai", apiKey: "sk-mock", onError: false });
+    const model = makeMockModel((n) => {
+      if (n === 1) return { text: JSON.stringify({ label: "violation", confidence: 0.99 }) };
+      if (n === 2) {
+        return {
+          finishReason: "tool-calls",
+          toolCalls: [{ toolCallId: "tc-1", toolName: "timeout", input: JSON.stringify({ userId: "u-bad", minutes: 5, reason: "First offense" }) }],
+        };
+      }
+      if (n === 3) {
+        return {
+          finishReason: "tool-calls",
+          toolCalls: [{ toolCallId: "tc-2", toolName: "kick", input: JSON.stringify({ userId: "u-bad", reason: "Escalation" }) }],
+        };
+      }
+      return { text: "Timed out and kicked u-bad." };
+    });
+
+    const timeoutSpy = vi.fn(async () => {});
+    const kickSpy = vi.fn(async () => {});
+    const guild = {
+      id: "g-1",
+      members: { cache: new Map([["u-bad", { id: "u-bad", timeout: timeoutSpy, kick: kickSpy }]]) },
+    };
+
+    const recipe = moderator({ store, client, model, rules: ["No spam"], modRoleIds: ["r-mod"] });
+    const discord = createFakeDiscordClient("bot-1");
+    recipe.register(discord);
+
+    const modReplies: any[] = [];
+    await discord.emit("messageCreate", {
+      id: "m-1",
+      content: "SPAM LINK",
+      guildId: "g-1",
+      channelId: "c-1",
+      guild,
+      author: { id: "u-bad", username: "Spammer" },
+      reply: async (p: unknown) => { modReplies.push(p); },
+    });
+    const firstApprove = modReplies[0].components[0].components[0].custom_id;
+    expect(firstApprove).toMatch(/^vybeai:mod:approve:/);
+
+    const followUpReplies: any[] = [];
+    await discord.emit("interactionCreate", {
+      customId: firstApprove,
+      guildId: "g-1",
+      guild,
+      user: { id: "u-mod" },
+      member: { id: "u-mod", roles: ["r-mod"] },
+      reply: async (p: unknown) => { followUpReplies.push(p); },
+    });
+    expect(timeoutSpy).toHaveBeenCalledWith(5 * 60_000, "First offense");
+    expect(kickSpy).not.toHaveBeenCalled();
+    expect(followUpReplies[0].components).toHaveLength(1);
+    const secondApprove = followUpReplies[0].components[0].components[0].custom_id;
+    expect(secondApprove).toMatch(/^vybeai:mod:approve:/);
+    expect(secondApprove).not.toBe(firstApprove);
+
+    const finalReplies: any[] = [];
+    await discord.emit("interactionCreate", {
+      customId: secondApprove,
+      guildId: "g-1",
+      guild,
+      user: { id: "u-mod" },
+      member: { id: "u-mod", roles: ["r-mod"] },
+      reply: async (p: unknown) => { finalReplies.push(p); },
+    });
+    expect(kickSpy).toHaveBeenCalledWith("Escalation");
+    expect(finalReplies[0].content).toBe("Timed out and kicked u-bad.");
   });
 });

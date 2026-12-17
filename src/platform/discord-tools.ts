@@ -124,6 +124,7 @@ const DEFAULT_ALLOW: readonly DiscordToolCategory[] = [
 ];
 
 const VIEW_CHANNEL_BIT = 1n << 10n;
+const READ_MESSAGE_HISTORY_BIT = 1n << 16n;
 const ADMINISTRATOR_BIT = 1n << 3n;
 
 const CHANNEL_TYPE_NAMES: Readonly<Record<number, string>> = {
@@ -173,6 +174,36 @@ function canViewChannel(
   }
   if (typeof perms.bitfield === "bigint") {
     return (perms.bitfield & (VIEW_CHANNEL_BIT | ADMINISTRATOR_BIT)) !== 0n;
+  }
+  return false;
+}
+
+function canReadMessages(
+  channel: DiscordChannelLike,
+  member: DiscordMemberLike | undefined,
+): boolean {
+  if (!member) {
+    return true;
+  }
+  if (typeof channel.permissionsFor !== "function") {
+    return false;
+  }
+  const perms = channel.permissionsFor(member);
+  if (perms === null || perms === undefined) {
+    return false;
+  }
+  const required = VIEW_CHANNEL_BIT | READ_MESSAGE_HISTORY_BIT;
+  if (typeof perms === "bigint") {
+    return (perms & ADMINISTRATOR_BIT) !== 0n || (perms & required) === required;
+  }
+  if (typeof perms.has === "function") {
+    return perms.has("ViewChannel") && perms.has("ReadMessageHistory");
+  }
+  if (typeof perms.bitfield === "bigint") {
+    return (
+      (perms.bitfield & ADMINISTRATOR_BIT) !== 0n ||
+      (perms.bitfield & required) === required
+    );
   }
   return false;
 }
@@ -360,7 +391,7 @@ export function discordTools(
             error: "Channel not found.",
           };
         }
-        if (!canViewChannel(channel, member)) {
+        if (!canReadMessages(channel, member)) {
           return {
             channelId,
             messages: [],

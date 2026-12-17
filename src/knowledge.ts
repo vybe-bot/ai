@@ -373,8 +373,33 @@ export function createKnowledge(options: KnowledgeOptions): Knowledge {
       0,
     );
 
+    let existingBytes = 0;
+    if (doc.id !== undefined) {
+      const existingDocs = await docs.listDocuments(namespace);
+      const existingDoc = existingDocs.find((d) => d.id === doc.id);
+      if (existingDoc) {
+        existingBytes += existingDoc.title
+          ? Buffer.byteLength(existingDoc.title, "utf8")
+          : 0;
+        existingBytes +=
+          existingDoc.metadata !== undefined
+            ? Buffer.byteLength(JSON.stringify(existingDoc.metadata), "utf8")
+            : 0;
+        const existingChunks = await docs.listChunks(namespace);
+        for (const chunk of existingChunks) {
+          if (chunk.docId === doc.id) {
+            existingBytes += Buffer.byteLength(chunk.text, "utf8");
+            if (chunk.embedding) {
+              existingBytes += chunk.embedding.byteLength;
+            }
+          }
+        }
+      }
+    }
+
     const currentBytes = await docs.namespaceBytes(namespace);
-    if (currentBytes + chunkTextBytes + titleBytes + metaBytes > maxBytes) {
+    const netCurrentBytes = Math.max(0, currentBytes - existingBytes);
+    if (netCurrentBytes + chunkTextBytes + titleBytes + metaBytes > maxBytes) {
       throw new AIRequestError(
         `Knowledge namespace "${namespace}" exceeds maxBytes limit (${maxBytes}).`,
         { reason: "bad_request", code: "knowledge_size_limit" },
@@ -403,7 +428,11 @@ export function createKnowledge(options: KnowledgeOptions): Knowledge {
       ? vectors.reduce((sum, v) => sum + (v ? v.length * 4 : 0), 0)
       : 0;
     if (
-      currentBytes + chunkTextBytes + embeddingBytes + titleBytes + metaBytes >
+      netCurrentBytes +
+        chunkTextBytes +
+        embeddingBytes +
+        titleBytes +
+        metaBytes >
       maxBytes
     ) {
       throw new AIRequestError(
@@ -448,16 +477,28 @@ export function createKnowledge(options: KnowledgeOptions): Knowledge {
     }
 
     const filter = searchOptions.filter;
-    const candidateLimit = filter
+    const hasFilter = filter !== undefined && Object.keys(filter).length > 0;
+    const candidateLimit = hasFilter
       ? Math.max(topK * 20, 200)
       : Math.max(topK * 4, 20);
 
+    let allChunks: StoredChunkMatch[] | null = hasFilter
+      ? await docs.listChunks(namespace)
+      : null;
+    if (allChunks && allChunks.length === 0) {
+      return [];
+    }
+
+    const bm25Limit = allChunks
+      ? Math.max(candidateLimit, allChunks.length)
+      : candidateLimit;
+
     const ftsQuery = escapeFts5Query(trimmedQuery);
     const bm25Raw = ftsQuery
-      ? await docs.searchBM25(namespace, ftsQuery, candidateLimit)
+      ? await docs.searchBM25(namespace, ftsQuery, bm25Limit)
       : [];
-    const bm25Matches = filter
-      ? bm25Raw.filter((m) => matchesFilter(m.metadata, filter))
+    const bm25Matches = hasFilter
+      ? bm25Raw.filter((m) => matchesFilter(m.metadata, filter)).slice(0, candidateLimit)
       : bm25Raw;
 
     let vectorMatches: StoredChunkMatch[] = [];
@@ -465,7 +506,9 @@ export function createKnowledge(options: KnowledgeOptions): Knowledge {
       options.embeddings !== false &&
       !(await docs.isKeywordOnly(namespace))
     ) {
-      const allChunks = await docs.listChunks(namespace);
+      if (!allChunks) {
+        allChunks = await docs.listChunks(namespace);
+      }
       const embeddedChunks = allChunks.filter(
         (chunk) =>
           chunk.embedding !== null &&

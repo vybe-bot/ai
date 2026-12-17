@@ -38,7 +38,7 @@ export interface ModMessageLike {
 export interface ModInteractionLike {
   readonly customId?: string; readonly guildId?: string | null; readonly guild?: ModGuildLike | null; readonly member?: ModMemberLike | null;
   readonly user: { readonly id: string; readonly username?: string; readonly globalName?: string | null };
-  reply(opts: string | { content: string; ephemeral?: boolean }): Promise<unknown>;
+  reply(opts: string | { content: string; ephemeral?: boolean; components?: unknown[] }): Promise<unknown>;
 }
 
 export interface ModDiscordClient {
@@ -112,6 +112,12 @@ export function moderator(options: ModeratorOptions): ModeratorRecipe {
   const pending = new Map<string, { thread: string; approvalIds: string[]; guildId?: string }>();
   const assistant = createAssistant({ store: options.store ?? memoryStore(), client: aiClient, model: options.model, persona: `You are a Discord server moderator. Rules:\n${rulesText}`, tools: (ctx) => buildModTools(ctx.context?.guild as ModGuildLike | undefined, enabled) });
   const classifyModel = typeof options.model === "object" && options.model !== null && "tier" in options.model ? assistant.model : options.model;
+  const buildApprovalReply = (thread: string, guildId: string | undefined, approvals: readonly { readonly id: string; readonly toolName: string; readonly args: Record<string, unknown> }[], prefix: string) => {
+    const token = randomUUID().slice(0, 12);
+    pending.set(token, { thread, approvalIds: approvals.map((a) => a.id), guildId });
+    const summary = approvals.map((a) => `${a.toolName}(${JSON.stringify(a.args)})`).join(", ");
+    return { content: `${prefix}: ${summary}`, components: [{ type: 1, components: [{ type: 2, style: 3, label: "Approve", custom_id: `vybeai:mod:approve:${token}` }, { type: 2, style: 4, label: "Deny", custom_id: `vybeai:mod:deny:${token}` }] }] };
+  };
 
   function register(discordClient: ModDiscordClient): void {
     discordClient.on("messageCreate", async (msg: ModMessageLike) => {
@@ -120,12 +126,8 @@ export function moderator(options: ModeratorOptions): ModeratorRecipe {
       if (verdict.label === "safe") return;
       const thread = msg.channelId ?? msg.id, guildId = msg.guildId ?? msg.guild?.id ?? undefined;
       const reply = await assistant.respond({ thread, guildId, user: { id: msg.author.id, name: msg.author.globalName ?? msg.author.username }, context: { guild: msg.guild ?? undefined }, text: `Flagged message from userId=${msg.author.id}: "${msg.content}". Take appropriate moderation action.` });
-      if (reply.pendingApprovals.length > 0) {
-        const token = randomUUID().slice(0, 12);
-        pending.set(token, { thread, approvalIds: reply.pendingApprovals.map((a) => a.id), guildId });
-        const summary = reply.pendingApprovals.map((a) => `${a.toolName}(${JSON.stringify(a.args)})`).join(", ");
-        await msg.reply({ content: `Moderation approval needed for <@${msg.author.id}>: ${summary}`, components: [{ type: 1, components: [{ type: 2, style: 3, label: "Approve", custom_id: `vybeai:mod:approve:${token}` }, { type: 2, style: 4, label: "Deny", custom_id: `vybeai:mod:deny:${token}` }] }] });
-      } else if (reply.text) await msg.reply(reply.chunks("discord")[0]);
+      if (reply.pendingApprovals.length > 0) await msg.reply(buildApprovalReply(thread, guildId, reply.pendingApprovals, `Moderation approval needed for <@${msg.author.id}>`));
+      else if (reply.text) await msg.reply(reply.chunks("discord")[0]);
     });
 
     discordClient.on("interactionCreate", async (i: ModInteractionLike) => {
@@ -135,9 +137,10 @@ export function moderator(options: ModeratorOptions): ModeratorRecipe {
       const entry = pending.get(match[2]);
       if (!entry) return void (await i.reply({ content: "This moderation request is no longer pending.", ephemeral: true }));
       pending.delete(match[2]);
-      const approved = match[1] === "approve";
-      const resumed = await assistant.resume({ thread: entry.thread, guildId: i.guildId ?? entry.guildId, user: { id: i.user.id, name: i.user.globalName ?? i.user.username }, context: { guild: i.guild ?? undefined }, approvals: entry.approvalIds.map((id) => ({ id, approved })) });
-      await i.reply({ content: resumed.text || (approved ? "Moderation action approved." : "Moderation action denied.") });
+      const approved = match[1] === "approve", guildId = i.guildId ?? entry.guildId;
+      const resumed = await assistant.resume({ thread: entry.thread, guildId, user: { id: i.user.id, name: i.user.globalName ?? i.user.username }, context: { guild: i.guild ?? undefined }, approvals: entry.approvalIds.map((id) => ({ id, approved })) });
+      if (resumed.pendingApprovals.length > 0) await i.reply(buildApprovalReply(entry.thread, guildId, resumed.pendingApprovals, "Follow-up moderation approval needed"));
+      else await i.reply({ content: resumed.text || (approved ? "Moderation action approved." : "Moderation action denied.") });
     });
   }
 

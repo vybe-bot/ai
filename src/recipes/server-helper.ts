@@ -89,7 +89,8 @@ export function serverHelper(options: ServerHelperOptions = {}): ServerHelperRec
     },
     tools: (ctx) => {
       const guild = ctx.context?.guild as DiscordGuildLike | undefined;
-      return guild ? discordTools(guild, { member: ctx.context?.member as DiscordMemberLike | undefined }) : {};
+      const member = ctx.context?.member as DiscordMemberLike | undefined;
+      return guild ? discordTools(guild, { member, allow: member ? ["channels", "roles", "members", "messages", "info"] : ["channels", "roles", "members", "info"] }) : {};
     },
   });
 

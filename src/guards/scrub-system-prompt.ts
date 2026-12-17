@@ -152,32 +152,111 @@ export function scrubSystemPrompt(
         return streamResult;
       }
 
-      const buffers = new Map<string, string>();
+      interface TextSegment {
+        id: string;
+        text: string;
+        startChunk?: Extract<LanguageModelV4StreamPart, { type: "text-start" }>;
+        started: boolean;
+        endChunk?: Extract<LanguageModelV4StreamPart, { type: "text-end" }>;
+      }
+
+      const segments: TextSegment[] = [];
+
+      const findOpenSegment = (id: string): TextSegment | undefined => {
+        for (let i = segments.length - 1; i >= 0; i--) {
+          if (segments[i].id === id && !segments[i].endChunk) {
+            return segments[i];
+          }
+        }
+        return undefined;
+      };
+
+      const emitSegmentStart = (
+        seg: TextSegment,
+        controller: TransformStreamDefaultController<LanguageModelV4StreamPart>,
+      ) => {
+        if (!seg.started && seg.startChunk) {
+          controller.enqueue(seg.startChunk);
+          seg.startChunk = undefined;
+        }
+        seg.started = true;
+      };
+
+      const drainCompletedEmptySegments = (
+        controller: TransformStreamDefaultController<LanguageModelV4StreamPart>,
+      ) => {
+        while (
+          segments.length > 0 &&
+          segments[0].text.length === 0 &&
+          segments[0].endChunk
+        ) {
+          const seg = segments.shift()!;
+          emitSegmentStart(seg, controller);
+          controller.enqueue(seg.endChunk!);
+        }
+      };
+
+      const emitAndConsume = (
+        scrubbed: string,
+        consumeLen: number,
+        controller: TransformStreamDefaultController<LanguageModelV4StreamPart>,
+      ) => {
+        const target =
+          segments.find((s) => s.text.length > 0) ?? segments[0];
+        if (scrubbed.length > 0 && target) {
+          emitSegmentStart(target, controller);
+          controller.enqueue({
+            type: "text-delta",
+            id: target.id,
+            delta: scrubbed,
+          });
+        }
+
+        let remaining = consumeLen;
+        let idx = 0;
+        while (remaining > 0 && idx < segments.length) {
+          const seg = segments[idx];
+          if (seg.text.length <= remaining) {
+            remaining -= seg.text.length;
+            seg.text = "";
+            if (seg.endChunk) {
+              emitSegmentStart(seg, controller);
+              controller.enqueue(seg.endChunk);
+              segments.splice(idx, 1);
+            } else {
+              idx++;
+            }
+          } else {
+            seg.text = seg.text.slice(remaining);
+            remaining = 0;
+          }
+        }
+        drainCompletedEmptySegments(controller);
+      };
 
       const flushBuffer = (
-        id: string,
         controller: TransformStreamDefaultController<LanguageModelV4StreamPart>,
         flushAll: boolean,
       ) => {
-        const buf = buffers.get(id);
-        if (!buf) return;
+        const combined = segments.map((s) => s.text).join("");
 
         if (flushAll) {
-          buffers.delete(id);
-          const scrubbed = scrubText(buf, spans, minSpan, action);
-          if (scrubbed.length > 0) {
-            controller.enqueue({ type: "text-delta", id, delta: scrubbed });
+          if (combined.length > 0) {
+            const scrubbed = scrubText(combined, spans, minSpan, action);
+            emitAndConsume(scrubbed, combined.length, controller);
           }
+          drainCompletedEmptySegments(controller);
+          segments.length = 0;
           return;
         }
 
-        if (buf.length < minSpan) {
+        if (combined.length < minSpan) {
           return;
         }
 
-        const intervals = findLeakedIntervals(buf, spans, minSpan);
+        const intervals = findLeakedIntervals(combined, spans, minSpan);
         if (intervals.length > 0 && action === "block") {
-          buffers.clear();
+          segments.length = 0;
           throw new AIRequestError("System prompt leakage detected", {
             reason: "bad_request",
             code: "system_prompt_leak",
@@ -187,32 +266,25 @@ export function scrubSystemPrompt(
         // If a leak reaches near the tail of the current buffer, keep buffering so
         // the full contiguous leaked span is collapsed into a single [REDACTED].
         const lastInterval = intervals[intervals.length - 1];
-        if (lastInterval && lastInterval.end > buf.length - minSpan) {
+        if (lastInterval && lastInterval.end > combined.length - minSpan) {
           const safeBefore = lastInterval.start;
           if (safeBefore > 0) {
-            const prefix = buf.slice(0, safeBefore);
+            const prefix = combined.slice(0, safeBefore);
             const prefixIntervals = intervals.slice(0, -1);
             const scrubbed = redactIntervals(prefix, prefixIntervals);
-            buffers.set(id, buf.slice(safeBefore));
-            if (scrubbed.length > 0) {
-              controller.enqueue({ type: "text-delta", id, delta: scrubbed });
-            }
+            emitAndConsume(scrubbed, safeBefore, controller);
           }
           return;
         }
 
         // Hold back (minSpan - 1) chars so any span starting in the tail can be
         // detected completely before being emitted.
-        const safeCutoff = buf.length - (minSpan - 1);
+        const safeCutoff = combined.length - (minSpan - 1);
         if (safeCutoff <= 0) return;
 
-        const prefix = buf.slice(0, safeCutoff);
-        const tail = buf.slice(safeCutoff);
+        const prefix = combined.slice(0, safeCutoff);
         const scrubbed = scrubText(prefix, spans, minSpan, action);
-        buffers.set(id, tail);
-        if (scrubbed.length > 0) {
-          controller.enqueue({ type: "text-delta", id, delta: scrubbed });
-        }
+        emitAndConsume(scrubbed, safeCutoff, controller);
       };
 
       const transform = new TransformStream<
@@ -220,33 +292,50 @@ export function scrubSystemPrompt(
         LanguageModelV4StreamPart
       >({
         transform(chunk, controller) {
+          if (chunk.type === "text-start") {
+            segments.push({
+              id: chunk.id,
+              text: "",
+              startChunk: chunk,
+              started: false,
+            });
+            return;
+          }
+
           if (chunk.type === "text-delta") {
-            buffers.set(chunk.id, (buffers.get(chunk.id) ?? "") + chunk.delta);
-            flushBuffer(chunk.id, controller, false);
+            let seg = findOpenSegment(chunk.id);
+            if (!seg) {
+              seg = { id: chunk.id, text: "", started: true };
+              segments.push(seg);
+            }
+            seg.text += chunk.delta;
+            flushBuffer(controller, false);
             return;
           }
 
           if (chunk.type === "text-end") {
-            flushBuffer(chunk.id, controller, true);
-            controller.enqueue(chunk);
-            return;
-          }
-
-          if (chunk.type === "finish") {
-            for (const id of [...buffers.keys()]) {
-              flushBuffer(id, controller, true);
+            const seg = findOpenSegment(chunk.id);
+            if (seg) {
+              seg.endChunk = chunk;
+              flushBuffer(controller, false);
+              drainCompletedEmptySegments(controller);
+            } else {
+              controller.enqueue(chunk);
             }
+            return;
+          }
+
+          if (chunk.type === "stream-start" || chunk.type === "response-metadata") {
             controller.enqueue(chunk);
             return;
           }
 
+          flushBuffer(controller, true);
           controller.enqueue(chunk);
         },
 
         flush(controller) {
-          for (const id of [...buffers.keys()]) {
-            flushBuffer(id, controller, true);
-          }
+          flushBuffer(controller, true);
         },
       });
 

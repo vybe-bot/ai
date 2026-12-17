@@ -2,9 +2,10 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ModelMessage } from "ai";
 import { createMemory } from "./memory.js";
+import type { AIStore } from "./store/index.js";
 import { _closeAllCachedDatabasesForTest } from "./store/sqlite-cache.js";
 import { memoryStore } from "./store/memory-store.js";
 import { sqliteStore } from "./store/sqlite.js";
@@ -236,5 +237,159 @@ describe("PR4 L2 store and memory v2", () => {
     expect(events).toEqual(["start-1", "end-1", "start-2", "end-2"]);
     const msgs = await mem.load();
     expect(msgs.map((m) => m.content)).toEqual(["first", "second"]);
+  });
+
+  it("opens isolated :memory: SQLite stores without creating a file and round-trips Uint8Array parts", async () => {
+    const storeA = sqliteStore({ path: ":memory:" });
+    const storeB = sqliteStore({ path: ":memory:" });
+    expect(existsSync(":memory:")).toBe(false);
+
+    const bytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+    const imageMsg: ModelMessage = {
+      role: "user",
+      content: [
+        { type: "text", text: "Look at this image" },
+        { type: "image", image: bytes },
+      ],
+    };
+
+    const memA = createMemory({ store: storeA, thread: "t-img", user: "t-img" });
+    const memB = createMemory({ store: storeB, thread: "t-img", user: "t-img" });
+
+    await memA.append([imageMsg]);
+    expect(await memB.load()).toEqual([]);
+
+    const loaded = await memA.load();
+    expect(loaded).toHaveLength(1);
+    const parts = loaded[0].content as Array<{ type: string; text?: string; image?: unknown }>;
+    expect(parts[0]).toEqual({ type: "text", text: "Look at this image" });
+    expect(parts[1].image).toBeInstanceOf(Uint8Array);
+    expect(parts[1].image).toEqual(bytes);
+  });
+
+  it("resolves append() even if post-append compaction check fails", async () => {
+    const base = memoryStore();
+    const failingStore: AIStore = {
+      ...base,
+      messages: {
+        ...base.messages,
+        load: vi.fn(async () => {
+          throw new Error("simulated load failure");
+        }),
+      },
+    };
+
+    const mem = createMemory({
+      store: failingStore,
+      thread: "t-fail-check",
+      user: "t-fail-check",
+      window: 2,
+      compact: { summarize: async () => "summary" },
+    });
+
+    await expect(
+      mem.append([{ role: "user", content: "committed message" }]),
+    ).resolves.toBeUndefined();
+    await expect(mem.flushCompaction()).resolves.toBeUndefined();
+
+    const stored = await base.messages.load("t-fail-check");
+    expect(stored).toHaveLength(1);
+    expect(stored[0].message).toEqual({
+      role: "user",
+      content: "committed message",
+    });
+  });
+
+  it("does not block lock() or lose concurrent append() during slow summarize()", async () => {
+    const store = memoryStore();
+    let markStarted!: () => void;
+    const summarizeStarted = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    let releaseSummarize!: () => void;
+    const allowSummarizeFinish = new Promise<void>((resolve) => {
+      releaseSummarize = resolve;
+    });
+
+    const mem = createMemory({
+      store,
+      thread: "t-concurrent-compact",
+      user: "t-concurrent-compact",
+      window: 2,
+      compact: {
+        keep: 2,
+        summarize: async () => {
+          markStarted();
+          await allowSummarizeFinish;
+          return "Earlier turns summarized.";
+        },
+      },
+    });
+
+    await mem.append([
+      { role: "user", content: "u1" },
+      { role: "assistant", content: "a1" },
+      { role: "user", content: "u2" },
+      { role: "assistant", content: "a2" },
+      { role: "user", content: "u3" },
+    ]);
+
+    await summarizeStarted;
+
+    // Must not deadlock or wait for slow summarize() while acquiring lock() + append()
+    await mem.lock(async () => {
+      await mem.append([{ role: "assistant", content: "concurrent reply" }]);
+    });
+
+    releaseSummarize();
+    await mem.flushCompaction();
+
+    const loaded = await mem.load({ speakerNames: false });
+    expect(loaded).toEqual([
+      {
+        role: "system",
+        content: "Summary of earlier conversation:\nEarlier turns summarized.",
+      },
+      { role: "user", content: "u3" },
+      { role: "assistant", content: "concurrent reply" },
+    ]);
+  });
+
+  it("drops a sole remaining orphaned tool message when trimming by maxTokens", async () => {
+    const store = memoryStore();
+    const mem = createMemory({
+      store,
+      thread: "t-orphan-tool",
+      user: "t-orphan-tool",
+      maxTokens: 10,
+    });
+
+    await mem.append([
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "tc_1",
+            toolName: "lookup",
+            input: { query: "some long query text to exceed token budget" },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "tc_1",
+            toolName: "lookup",
+            output: { type: "text", value: "result payload" },
+          },
+        ],
+      },
+    ]);
+
+    const loaded = await mem.load();
+    expect(loaded).toEqual([]);
   });
 });

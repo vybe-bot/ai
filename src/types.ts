@@ -219,6 +219,7 @@ export interface AIChatResult {
   readonly finishReason: string;
   readonly messages: ModelMessage[];
   readonly raw: unknown;
+  readonly providerMetadata?: Record<string, unknown>;
 }
 
 export type AIStreamOptions = AIChatOptions;
@@ -228,6 +229,7 @@ export interface AIStreamResult extends AsyncIterable<string> {
   readonly usage: Promise<AIUsage>;
   readonly toolCalls: Promise<readonly AIToolCall[]>;
   readonly finishReason: Promise<string>;
+  readonly providerMetadata: Promise<Record<string, unknown> | undefined>;
 }
 
 export type AITextOptions = Omit<AIChatOptions, "messages">;
@@ -300,6 +302,7 @@ export interface AIRunStep {
   }[];
   readonly usage: AIUsage;
   readonly finishReason: string;
+  readonly providerMetadata?: Record<string, unknown>;
 }
 
 export interface AIRunResult {

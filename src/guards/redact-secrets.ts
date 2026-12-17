@@ -149,35 +149,110 @@ export function redactSecrets(): LanguageModelMiddleware {
 
     async wrapStream({ doStream }) {
       const streamResult = await doStream();
-      const buffers = new Map<string, string>();
+
+      interface TextSegment {
+        id: string;
+        text: string;
+        startChunk?: Extract<LanguageModelV4StreamPart, { type: "text-start" }>;
+        started: boolean;
+        endChunk?: Extract<LanguageModelV4StreamPart, { type: "text-end" }>;
+      }
+
+      const segments: TextSegment[] = [];
+
+      const findOpenSegment = (id: string): TextSegment | undefined => {
+        for (let i = segments.length - 1; i >= 0; i--) {
+          if (segments[i].id === id && !segments[i].endChunk) {
+            return segments[i];
+          }
+        }
+        return undefined;
+      };
+
+      const emitSegmentStart = (
+        seg: TextSegment,
+        controller: TransformStreamDefaultController<LanguageModelV4StreamPart>,
+      ) => {
+        if (!seg.started && seg.startChunk) {
+          controller.enqueue(seg.startChunk);
+          seg.startChunk = undefined;
+        }
+        seg.started = true;
+      };
+
+      const drainCompletedEmptySegments = (
+        controller: TransformStreamDefaultController<LanguageModelV4StreamPart>,
+      ) => {
+        while (
+          segments.length > 0 &&
+          segments[0].text.length === 0 &&
+          segments[0].endChunk
+        ) {
+          const seg = segments.shift()!;
+          emitSegmentStart(seg, controller);
+          controller.enqueue(seg.endChunk!);
+        }
+      };
+
+      const emitAndConsume = (
+        scrubbed: string,
+        consumeLen: number,
+        controller: TransformStreamDefaultController<LanguageModelV4StreamPart>,
+      ) => {
+        const target =
+          segments.find((s) => s.text.length > 0) ?? segments[0];
+        if (scrubbed.length > 0 && target) {
+          emitSegmentStart(target, controller);
+          controller.enqueue({
+            type: "text-delta",
+            id: target.id,
+            delta: scrubbed,
+          });
+        }
+
+        let remaining = consumeLen;
+        let idx = 0;
+        while (remaining > 0 && idx < segments.length) {
+          const seg = segments[idx];
+          if (seg.text.length <= remaining) {
+            remaining -= seg.text.length;
+            seg.text = "";
+            if (seg.endChunk) {
+              emitSegmentStart(seg, controller);
+              controller.enqueue(seg.endChunk);
+              segments.splice(idx, 1);
+            } else {
+              idx++;
+            }
+          } else {
+            seg.text = seg.text.slice(remaining);
+            remaining = 0;
+          }
+        }
+        drainCompletedEmptySegments(controller);
+      };
 
       const flushBuffer = (
-        id: string,
         controller: TransformStreamDefaultController<LanguageModelV4StreamPart>,
         flushAll: boolean,
       ) => {
-        const buf = buffers.get(id);
-        if (!buf) return;
-
+        const combined = segments.map((s) => s.text).join("");
         if (flushAll) {
-          buffers.delete(id);
-          const scrubbed = redactSecretText(buf);
-          if (scrubbed.length > 0) {
-            controller.enqueue({ type: "text-delta", id, delta: scrubbed });
+          if (combined.length > 0) {
+            const scrubbed = redactSecretText(combined);
+            emitAndConsume(scrubbed, combined.length, controller);
           }
+          drainCompletedEmptySegments(controller);
+          segments.length = 0;
           return;
         }
 
-        const cut = findSafeCutIndex(buf);
+        const cut = findSafeCutIndex(combined);
         if (cut <= 0) return;
 
-        const prefix = buf.slice(0, cut);
-        const tail = buf.slice(cut);
-        buffers.set(id, tail);
+        const prefix = combined.slice(0, cut);
         const scrubbed = redactSecretText(prefix);
-        if (scrubbed.length > 0) {
-          controller.enqueue({ type: "text-delta", id, delta: scrubbed });
-        }
+        emitAndConsume(scrubbed, cut, controller);
       };
 
       const transform = new TransformStream<
@@ -185,33 +260,50 @@ export function redactSecrets(): LanguageModelMiddleware {
         LanguageModelV4StreamPart
       >({
         transform(chunk, controller) {
+          if (chunk.type === "text-start") {
+            segments.push({
+              id: chunk.id,
+              text: "",
+              startChunk: chunk,
+              started: false,
+            });
+            return;
+          }
+
           if (chunk.type === "text-delta") {
-            buffers.set(chunk.id, (buffers.get(chunk.id) ?? "") + chunk.delta);
-            flushBuffer(chunk.id, controller, false);
+            let seg = findOpenSegment(chunk.id);
+            if (!seg) {
+              seg = { id: chunk.id, text: "", started: true };
+              segments.push(seg);
+            }
+            seg.text += chunk.delta;
+            flushBuffer(controller, false);
             return;
           }
 
           if (chunk.type === "text-end") {
-            flushBuffer(chunk.id, controller, true);
-            controller.enqueue(chunk);
-            return;
-          }
-
-          if (chunk.type === "finish") {
-            for (const id of [...buffers.keys()]) {
-              flushBuffer(id, controller, true);
+            const seg = findOpenSegment(chunk.id);
+            if (seg) {
+              seg.endChunk = chunk;
+              flushBuffer(controller, false);
+              drainCompletedEmptySegments(controller);
+            } else {
+              controller.enqueue(chunk);
             }
+            return;
+          }
+
+          if (chunk.type === "stream-start" || chunk.type === "response-metadata") {
             controller.enqueue(chunk);
             return;
           }
 
+          flushBuffer(controller, true);
           controller.enqueue(chunk);
         },
 
         flush(controller) {
-          for (const id of [...buffers.keys()]) {
-            flushBuffer(id, controller, true);
-          }
+          flushBuffer(controller, true);
         },
       });
 
