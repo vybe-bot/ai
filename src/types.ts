@@ -320,7 +320,11 @@ export interface AIMemoryOptions {
 
 export interface AIMemory {
   with(userText: string): AIMessage[];
-  save(result: string | { readonly text: string }): void;
+  save(
+    result:
+      | string
+      | { readonly text: string; readonly messages?: readonly ModelMessage[] },
+  ): void;
   clear(): void;
   messages(): AIMessage[];
   close(): void;
