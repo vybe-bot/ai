@@ -1,12 +1,15 @@
 import type { AIStore, StoredMessage } from "./index.js";
+import { createMemoryDocsStore } from "./memory-docs.js";
 
 export function memoryStore(): AIStore {
   const threads = new Map<string, StoredMessage[]>();
   const profiles = new Map<string, Record<string, unknown>>();
   const meta = new Map<string, string>();
+  const docs = createMemoryDocsStore();
   let nextId = 1;
 
   return {
+    docs,
     messages: {
       async load(thread, opts) {
         const list = threads.get(thread) ?? [];

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.1.0] - Unreleased
 
 ### Added
+- L2 `createKnowledge({ store, namespace, embeddings, chunk, maxBytes })` with heading/paragraph/size chunking, SQLite FTS5 BM25 + Float32 cosine hybrid Reciprocal Rank Fusion search, automatic keyword-only fallback on missing embedding models, 50 MB default namespace cap, and `asTool()`.
 - L2 `AIStore` interface with `sqliteStore({ path?, db? })` (WAL mode, versioned `ai_meta` migrations) and `memoryStore()`.
 - L2 `createMemory({ store, thread, user, window, maxTokens, compact, profile })` (v2) with shared-channel speaker names, full `ModelMessage` & tool call persistence, background compaction, per-user profiles (`profileTool()`, `profileText()`), and per-thread `lock(fn)`.
 - Automatic one-time lazy migration from legacy 1.0 `vybebot-ai-memory.sqlite` into `vybebot-ai.sqlite`.

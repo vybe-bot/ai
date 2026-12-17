@@ -13,6 +13,21 @@ export {
   isAIUnavailable,
   setAIErrorHandler,
 } from "./errors.js";
+export {
+  chunkText,
+  createKnowledge,
+  escapeFts5Query,
+  type Knowledge,
+  type KnowledgeChunkOptions,
+  type KnowledgeDocumentInput,
+  type KnowledgeListOptions,
+  type KnowledgeOptions,
+  type KnowledgeSearchOptions,
+  type KnowledgeSearchResult,
+  type KnowledgeSearchToolArgs,
+  type KnowledgeSearchToolOptions,
+  type KnowledgeSearchToolOutput,
+} from "./knowledge.js";
 export { createMemory } from "./memory.js";
 export {
   createMemoryV2,
