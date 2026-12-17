@@ -49,6 +49,7 @@ try {
       import {
         ai,
         createAI,
+        createKnowledge,
         createMemory,
         defineTool,
         getAIConfig,
@@ -66,6 +67,11 @@ try {
       const v2mem = createMemory({ store: memoryStore(), thread: "t1", user: "u1" });
       await v2mem.append([{ role: "user", content: "hi" }], { author: { id: "u1", name: "User" } });
       assert.equal((await v2mem.load()).length, 1);
+
+      const kb = createKnowledge({ store: memoryStore(), namespace: "pack-kb", embeddings: false });
+      await kb.add({ title: "Docs", text: "VybeBot supports Discord and Telegram bots." });
+      const hits = await kb.search("Discord");
+      assert.equal(hits.length, 1);
 
       assert.equal(typeof defineTool, "function");
       import { vybe, createVybeModels } from "@vybebot/ai/models";
