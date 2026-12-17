@@ -9,6 +9,17 @@ const FALLBACK_REASONS: ReadonlySet<AIErrorReason> = new Set([
   "upstream",
 ]);
 
+const COOLDOWN_MS = 60_000;
+const WARN_INTERVAL_MS = 60_000;
+
+const lastWarnAt = new Map<string, number>();
+const unavailableUntil = new Map<string, number>();
+
+export function _resetFallbackStateForTest(): void {
+  lastWarnAt.clear();
+  unavailableUntil.clear();
+}
+
 export interface FallbackCandidate {
   readonly id: string;
   readonly model: LanguageModel;
@@ -16,6 +27,24 @@ export interface FallbackCandidate {
 
 function isObjectLanguageModel(model: LanguageModel): model is LanguageModelV4 {
   return typeof model === "object" && model !== null && "doGenerate" in model;
+}
+
+function candidateKey(candidate: FallbackCandidate): string {
+  if (isObjectLanguageModel(candidate.model)) {
+    return `${candidate.model.provider}:${candidate.model.modelId}`;
+  }
+  return candidate.id;
+}
+
+function warnFallback(fromId: string, toId: string, reason: AIErrorReason): void {
+  const key = `${fromId}->${toId}`;
+  const now = Date.now();
+  const prev = lastWarnAt.get(key);
+  if (prev !== undefined && now - prev < WARN_INTERVAL_MS) {
+    return;
+  }
+  lastWarnAt.set(key, now);
+  console.warn(`[@vybebot/ai] fallback from ${fromId} to ${toId} (${reason})`);
 }
 
 function isContentStreamPart(part: LanguageModelV4StreamPart): boolean {
@@ -56,9 +85,16 @@ export function createFallbackLanguageModel(
     },
 
     async doGenerate(options: LanguageModelV4CallOptions) {
+      const now = Date.now();
+      const available = candidates.filter((c) => {
+        const until = unavailableUntil.get(candidateKey(c));
+        return until === undefined || until <= now;
+      });
+      const activeCandidates = available.length > 0 ? available : candidates;
+
       let lastError: unknown;
-      for (let i = 0; i < candidates.length; i++) {
-        const current = candidates[i];
+      for (let i = 0; i < activeCandidates.length; i++) {
+        const current = activeCandidates[i];
         if (!isObjectLanguageModel(current.model)) {
           throw new Error(`Fallback model "${current.id}" is not an instantiated LanguageModel`);
         }
@@ -67,11 +103,12 @@ export function createFallbackLanguageModel(
         } catch (error) {
           lastError = error;
           const mapped = mapAISDKError(error);
-          const next = candidates[i + 1];
+          if (mapped.reason === "model_unavailable") {
+            unavailableUntil.set(candidateKey(current), Date.now() + COOLDOWN_MS);
+          }
+          const next = activeCandidates[i + 1];
           if (next && FALLBACK_REASONS.has(mapped.reason)) {
-            console.warn(
-              `[@vybebot/ai] fallback from ${current.id} to ${next.id} (${mapped.reason})`,
-            );
+            warnFallback(current.id, next.id, mapped.reason);
             continue;
           }
           throw error;
@@ -81,14 +118,21 @@ export function createFallbackLanguageModel(
     },
 
     async doStream(options: LanguageModelV4CallOptions) {
-      for (let i = 0; i < candidates.length; i++) {
-        const current = candidates[i];
+      const now = Date.now();
+      const available = candidates.filter((c) => {
+        const until = unavailableUntil.get(candidateKey(c));
+        return until === undefined || until <= now;
+      });
+      const activeCandidates = available.length > 0 ? available : candidates;
+
+      for (let i = 0; i < activeCandidates.length; i++) {
+        const current = activeCandidates[i];
         if (!isObjectLanguageModel(current.model)) {
           throw new Error(`Fallback model "${current.id}" is not an instantiated LanguageModel`);
         }
         try {
           const initial = await current.model.doStream(options);
-          if (i === candidates.length - 1) {
+          if (i === activeCandidates.length - 1) {
             return initial;
           }
 
@@ -127,11 +171,12 @@ export function createFallbackLanguageModel(
           if (fallbackError !== undefined && !startedOutput) {
             await reader.cancel().catch(() => {});
             const mapped = mapAISDKError(fallbackError);
-            const next = candidates[i + 1];
+            if (mapped.reason === "model_unavailable") {
+              unavailableUntil.set(candidateKey(current), Date.now() + COOLDOWN_MS);
+            }
+            const next = activeCandidates[i + 1];
             if (next && FALLBACK_REASONS.has(mapped.reason)) {
-              console.warn(
-                `[@vybebot/ai] fallback from ${current.id} to ${next.id} (${mapped.reason})`,
-              );
+              warnFallback(current.id, next.id, mapped.reason);
               continue;
             }
             throw fallbackError;
@@ -166,11 +211,12 @@ export function createFallbackLanguageModel(
           };
         } catch (error) {
           const mapped = mapAISDKError(error);
-          const next = candidates[i + 1];
+          if (mapped.reason === "model_unavailable") {
+            unavailableUntil.set(candidateKey(current), Date.now() + COOLDOWN_MS);
+          }
+          const next = activeCandidates[i + 1];
           if (next && FALLBACK_REASONS.has(mapped.reason)) {
-            console.warn(
-              `[@vybebot/ai] fallback from ${current.id} to ${next.id} (${mapped.reason})`,
-            );
+            warnFallback(current.id, next.id, mapped.reason);
             continue;
           }
           throw error;

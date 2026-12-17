@@ -128,6 +128,7 @@ export interface AssistantConfig {
   readonly limits?: AssistantLimitsConfig;
   readonly locale?: "auto" | string;
   readonly maxSteps?: number;
+  readonly pendingApprovalTtlMs?: number;
   readonly hooks?: AssistantHooks;
   readonly client?: AIClient;
 }
@@ -167,6 +168,62 @@ const ZERO_USAGE: AIUsage = {
   outputTokens: 0,
   totalTokens: 0,
 };
+
+const DEFAULT_PENDING_APPROVAL_TTL_MS = 15 * 60 * 1000;
+const PENDING_APPROVAL_SCOPE = "assistant:pending";
+const EXPIRED_APPROVAL_TEXT = "This request expired, ask again.";
+
+function sanitizeJsonValue(
+  value: unknown,
+  seen = new WeakSet<object>(),
+  depth = 0,
+): unknown {
+  if (depth > 12) return undefined;
+  if (value === null || typeof value === "string" || typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (
+    typeof value === "undefined" ||
+    typeof value === "bigint" ||
+    typeof value === "function" ||
+    typeof value === "symbol"
+  ) {
+    return undefined;
+  }
+  if (value instanceof URL) {
+    return value.toString();
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return undefined;
+    seen.add(value);
+    const out = value.map((item) => sanitizeJsonValue(item, seen, depth + 1) ?? null);
+    seen.delete(value);
+    return out;
+  }
+  if (typeof value === "object") {
+    if (seen.has(value)) return undefined;
+    seen.add(value);
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      let raw: unknown;
+      try {
+        raw = (value as Record<string, unknown>)[key];
+      } catch {
+        continue;
+      }
+      const sanitized = sanitizeJsonValue(raw, seen, depth + 1);
+      if (sanitized !== undefined) {
+        out[key] = sanitized;
+      }
+    }
+    seen.delete(value);
+    return out;
+  }
+  return undefined;
+}
 
 function isAIMemoryV2Instance(val: unknown): val is AIMemoryV2 {
   return (
@@ -262,6 +319,7 @@ interface PendingRunState {
   readonly guildId?: string;
   readonly locale?: string;
   readonly context?: Record<string, unknown>;
+  readonly expiresAt: number;
 }
 
 export function createAssistant(config: AssistantConfig): Assistant {
@@ -397,6 +455,75 @@ export function createAssistant(config: AssistantConfig): Assistant {
   }
 
   const pendingRuns = new Map<string, PendingRunState>();
+  const pendingApprovalTtlMs =
+    config.pendingApprovalTtlMs ?? DEFAULT_PENDING_APPROVAL_TTL_MS;
+
+  async function savePendingRun(
+    thread: string,
+    state: PendingRunState,
+  ): Promise<void> {
+    const payload = sanitizeJsonValue({
+      resolvedThread: state.resolvedThread,
+      messages: state.messages,
+      userMsg: state.userMsg,
+      user: state.user,
+      systemPrompt: state.systemPrompt,
+      ...(state.guildId !== undefined ? { guildId: state.guildId } : {}),
+      ...(state.locale !== undefined ? { locale: state.locale } : {}),
+      ...(state.context !== undefined ? { context: state.context } : {}),
+      expiresAt: state.expiresAt,
+    }) as Record<string, unknown>;
+    await resolvedStore.profiles.set(PENDING_APPROVAL_SCOPE, thread, payload);
+  }
+
+  async function clearPendingRun(thread: string): Promise<void> {
+    pendingRuns.delete(thread);
+    await resolvedStore.profiles.set(PENDING_APPROVAL_SCOPE, thread, {
+      cleared: true,
+    });
+  }
+
+  async function loadPendingRun(thread: string): Promise<PendingRunState | null> {
+    const inMemory = pendingRuns.get(thread);
+    if (inMemory) return inMemory;
+
+    const record = await resolvedStore.profiles.get(
+      PENDING_APPROVAL_SCOPE,
+      thread,
+    );
+    if (!record || record.cleared === true) return null;
+    if (
+      typeof record.resolvedThread !== "string" ||
+      !Array.isArray(record.messages) ||
+      typeof record.expiresAt !== "number" ||
+      !record.user ||
+      typeof record.user !== "object" ||
+      typeof (record.user as { id?: unknown }).id !== "string" ||
+      !record.userMsg ||
+      typeof record.userMsg !== "object"
+    ) {
+      return null;
+    }
+
+    const restored: PendingRunState = {
+      resolvedThread: record.resolvedThread,
+      messages: record.messages as ModelMessage[],
+      userMsg: record.userMsg as ModelMessage,
+      user: record.user as AssistantUser,
+      systemPrompt:
+        typeof record.systemPrompt === "string" ? record.systemPrompt : "",
+      ...(typeof record.guildId === "string"
+        ? { guildId: record.guildId }
+        : {}),
+      ...(typeof record.locale === "string" ? { locale: record.locale } : {}),
+      ...(record.context && typeof record.context === "object"
+        ? { context: record.context as Record<string, unknown> }
+        : {}),
+      expiresAt: record.expiresAt,
+    };
+    pendingRuns.set(thread, restored);
+    return restored;
+  }
 
   async function respond(input: AssistantRespondInput): Promise<AssistantReply> {
     const guildId =
@@ -454,6 +581,8 @@ export function createAssistant(config: AssistantConfig): Assistant {
 
     return withThreadLock(resolvedThread, async () => {
       try {
+        await clearPendingRun(input.thread);
+
         let userText = input.text;
         let extraSystem: string | undefined;
 
@@ -520,7 +649,7 @@ export function createAssistant(config: AssistantConfig): Assistant {
         });
 
         if (runResult.pendingApprovals.length > 0) {
-          pendingRuns.set(input.thread, {
+          const pendingState: PendingRunState = {
             resolvedThread,
             messages: runResult.messages,
             userMsg,
@@ -529,7 +658,10 @@ export function createAssistant(config: AssistantConfig): Assistant {
             guildId,
             locale: input.locale,
             context: input.context,
-          });
+            expiresAt: Date.now() + pendingApprovalTtlMs,
+          };
+          pendingRuns.set(input.thread, pendingState);
+          await savePendingRun(input.thread, pendingState);
           await config.hooks?.onApproval?.(ctx, runResult.pendingApprovals);
           const reply = makeReply(
             runResult.text || "This action requires approval before continuing.",
@@ -571,26 +703,30 @@ export function createAssistant(config: AssistantConfig): Assistant {
   }
 
   async function resume(input: AssistantResumeInput): Promise<AssistantReply> {
-    const pending = pendingRuns.get(input.thread);
-    if (!pending) {
-      throw new AIRequestError(
-        `No pending approval found for thread "${input.thread}".`,
-        { reason: "bad_request", code: "no_pending_approval" },
-      );
+    const initialPending = await loadPendingRun(input.thread);
+    if (!initialPending || Date.now() > initialPending.expiresAt) {
+      await clearPendingRun(input.thread);
+      return makeReply(EXPIRED_APPROVAL_TEXT, { error: "bad_request" });
     }
 
-    const user = input.user ?? pending.user;
-    const locale = effectiveLocale(input.locale ?? pending.locale);
-    const guildId = input.guildId ?? pending.guildId;
-    const ctx: AssistantContext = {
-      thread: input.thread,
-      user,
-      guildId,
-      locale: input.locale ?? pending.locale,
-      context: input.context ?? pending.context,
-    };
+    return withThreadLock(initialPending.resolvedThread, async () => {
+      const pending = await loadPendingRun(input.thread);
+      if (!pending || Date.now() > pending.expiresAt) {
+        await clearPendingRun(input.thread);
+        return makeReply(EXPIRED_APPROVAL_TEXT, { error: "bad_request" });
+      }
 
-    return withThreadLock(pending.resolvedThread, async () => {
+      const user = input.user ?? pending.user;
+      const locale = effectiveLocale(input.locale ?? pending.locale);
+      const guildId = input.guildId ?? pending.guildId;
+      const ctx: AssistantContext = {
+        thread: input.thread,
+        user,
+        guildId,
+        locale: input.locale ?? pending.locale,
+        context: input.context ?? pending.context,
+      };
+
       try {
         const mem = getMemory(pending.resolvedThread, user.id);
         const tools = await resolveToolsForContext(ctx, mem);
@@ -606,10 +742,13 @@ export function createAssistant(config: AssistantConfig): Assistant {
         });
 
         if (runResult.pendingApprovals.length > 0) {
-          pendingRuns.set(input.thread, {
+          const nextPending: PendingRunState = {
             ...pending,
             messages: runResult.messages,
-          });
+            expiresAt: Date.now() + pendingApprovalTtlMs,
+          };
+          pendingRuns.set(input.thread, nextPending);
+          await savePendingRun(input.thread, nextPending);
           await config.hooks?.onApproval?.(ctx, runResult.pendingApprovals);
           const reply = makeReply(
             runResult.text || "This action requires approval before continuing.",
@@ -622,7 +761,7 @@ export function createAssistant(config: AssistantConfig): Assistant {
           return reply;
         }
 
-        pendingRuns.delete(input.thread);
+        await clearPendingRun(input.thread);
 
         if (mem) {
           await mem.append([pending.userMsg, ...runResult.messages], {

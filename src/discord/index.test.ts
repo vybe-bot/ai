@@ -1,4 +1,10 @@
-import type { Client, Interaction, Message } from "discord.js";
+import type {
+  APIInteractionGuildMember,
+  Client,
+  GuildMember,
+  Interaction,
+  Message,
+} from "discord.js";
 import { describe, expect, it, vi } from "vitest";
 import type { Assistant, AssistantReply } from "../assistant.js";
 import { splitMessage } from "../split.js";
@@ -9,6 +15,7 @@ import {
   type DiscordAdapterInteractionLike,
   type DiscordAdapterMessageLike,
   type DiscordClientLike,
+  type DiscordMemberLike,
 } from "./index.js";
 
 function makeReply(
@@ -82,14 +89,20 @@ describe("discord adapter", () => {
       realClient: Client,
       realMessage: Message,
       realInteraction: Interaction,
+      realGuildMember: GuildMember,
+      realApiMember: APIInteractionGuildMember,
       assistant: Assistant,
     ) => {
       const clientLike: DiscordClientLike = realClient;
       const msgLike: DiscordAdapterMessageLike = realMessage;
       const interactionLike: DiscordAdapterInteractionLike = realInteraction;
+      const guildMemberLike: DiscordMemberLike = realGuildMember;
+      const apiMemberLike: DiscordMemberLike = realApiMember;
       void clientLike;
       void msgLike;
       void interactionLike;
+      void guildMemberLike;
+      void apiMemberLike;
 
       const detach = discord.attach(realClient, assistant, {
         reply: "mention",
@@ -499,6 +512,132 @@ describe("discord adapter", () => {
     expect(followUp).toHaveBeenCalledWith({
       content: "y".repeat(30),
       allowedMentions: { parse: [] },
+    });
+  });
+
+  it("enforces safe default canApprove (denies third party, allows requester and ManageGuild/Admin)", async () => {
+    const client = new FakeDiscordClient();
+    const respond = vi.fn(async () =>
+      makeReply("Need approval.", {
+        pendingApprovals: [
+          { id: "apr-safe-1", toolName: "delete_msg", args: {} },
+          { id: "apr-safe-2", toolName: "kick_user", args: {} },
+          { id: "apr-safe-3", toolName: "ban_user", args: {} },
+          { id: "apr-safe-4", toolName: "purge", args: {} },
+        ],
+      }),
+    );
+    const resume = vi.fn(async () => makeReply("Approved and executed."));
+    const assistant = makeFakeAssistant({ respond, resume });
+
+    discord.attach(client, assistant, { reply: "always" });
+
+    // Requester triggers approvals via messageCreate -> replyToDiscord
+    await client.emit("messageCreate", {
+      content: "do dangerous stuff",
+      channelId: "chan-safe",
+      guildId: "g-safe",
+      author: { id: "requester-1", username: "req" },
+      reply: vi.fn(async () => {}),
+    });
+
+    // 1. Unprivileged third party is denied with ephemeral flags: 64
+    const thirdPartyReply = vi.fn(async () => {});
+    await client.emit("interactionCreate", {
+      customId: "vybeai:approve:apr-safe-1",
+      channelId: "chan-safe",
+      guildId: "g-safe",
+      user: { id: "stranger-1", username: "stranger" },
+      member: { permissions: "0" },
+      isButton: () => true,
+      reply: thirdPartyReply,
+    });
+    expect(resume).not.toHaveBeenCalled();
+    expect(thirdPartyReply).toHaveBeenCalledWith({
+      content: "Only the requester or a server manager can approve this action.",
+      allowedMentions: { parse: [] },
+      flags: 64,
+    });
+
+    // 2. Original requester is allowed
+    const reqUpdate = vi.fn(async () => {});
+    await client.emit("interactionCreate", {
+      customId: "vybeai:approve:apr-safe-1",
+      channelId: "chan-safe",
+      guildId: "g-safe",
+      user: { id: "requester-1", username: "req" },
+      isButton: () => true,
+      update: reqUpdate,
+    });
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(reqUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ content: "Approved and executed." }),
+    );
+
+    // 3. ManageGuild member via .has() is allowed
+    await client.emit("interactionCreate", {
+      customId: "vybeai:approve:apr-safe-2",
+      channelId: "chan-safe",
+      guildId: "g-safe",
+      user: { id: "mod-has" },
+      member: {
+        permissions: {
+          has: (perm: string | bigint) => perm === "ManageGuild",
+        },
+      },
+      isButton: () => true,
+      update: vi.fn(async () => {}),
+    });
+    expect(resume).toHaveBeenCalledTimes(2);
+
+    // 4. ManageGuild member via string bitfield (1n << 5n = 32) is allowed
+    await client.emit("interactionCreate", {
+      customId: "vybeai:approve:apr-safe-3",
+      channelId: "chan-safe",
+      guildId: "g-safe",
+      user: { id: "mod-str" },
+      member: { permissions: "32" },
+      isButton: () => true,
+      update: vi.fn(async () => {}),
+    });
+    expect(resume).toHaveBeenCalledTimes(3);
+
+    // 5. Administrator member via bigint bitfield (1n << 3n = 8n) is allowed
+    await client.emit("interactionCreate", {
+      customId: "vybeai:approve:apr-safe-4",
+      channelId: "chan-safe",
+      guildId: "g-safe",
+      user: { id: "admin-bigint" },
+      member: { permissions: 1n << 3n },
+      isButton: () => true,
+      update: vi.fn(async () => {}),
+    });
+    expect(resume).toHaveBeenCalledTimes(4);
+  });
+
+  it("allows anyone when explicit canApprove: () => true is passed and handles expired/unknown approval cleanly", async () => {
+    const client = new FakeDiscordClient();
+    const resume = vi.fn(async () =>
+      makeReply("This request expired, ask again.", { error: "bad_request" }),
+    );
+    const assistant = makeFakeAssistant({ resume });
+
+    discord.attach(client, assistant, { canApprove: () => true });
+
+    const updateFn = vi.fn(async () => {});
+    await client.emit("interactionCreate", {
+      customId: "vybeai:approve:unknown-expired-id",
+      channelId: "chan-exp",
+      user: { id: "random-anyone", username: "anyone" },
+      isButton: () => true,
+      update: updateFn,
+    });
+
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(updateFn).toHaveBeenCalledWith({
+      content: "This request expired, ask again.",
+      allowedMentions: { parse: [] },
+      components: [],
     });
   });
 });

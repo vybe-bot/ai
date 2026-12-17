@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - One-time warning when `PERSISTENT_DATA_DIR` is unset and conversation memory falls back to RAM.
 
 ### Fixed
+- Knowledge search now matches CJK (Japanese, Chinese, Korean) queries via a synced FTS5 `trigram` index and short-token `LIKE` fallback in SQLite (plus CJK substring matching in `memoryStore()`).
+- Discord and Telegram approval buttons now restrict approval by default to the original requester or a server manager (`ManageGuild`/`Administrator` on Discord, chat admin/private chat on Telegram) unless an explicit `canApprove` handler is provided.
+- Fallback warnings are rate-limited to once per model pair per 60 seconds, and models returning `model_unavailable` are skipped for 60 seconds when fallback alternatives exist.
+- Pending approvals in `createAssistant()` now persist in `AIStore`, expire after 15 minutes (`pendingApprovalTtlMs`), clear on new thread messages, and reply with `"This request expired, ask again."` when stale.
 - Hoist `{ role: "system" }` entries from `messages` (including `ai.memory(..., { system })`) into `system` in `chat`, `stream`, and `run`.
 - `isAIUnavailable(error)` now returns `false` for `not_configured`, `bad_request`, `model_unavailable`, and `aborted` (previously misclassified `AIConfigError` and local prompt errors as outages).
 - Cache one SQLite `DatabaseSync` connection per resolved path with `process.once("exit")` cleanup; `memory.close()` is now a safe no-op.

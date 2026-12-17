@@ -54,6 +54,10 @@ export interface TelegramAdapterCallbackQueryLike {
   };
 }
 
+export interface TelegramChatMemberLike {
+  readonly status?: string;
+}
+
 export interface TelegramAdapterContextLike extends TypingTargetLike {
   readonly chat?: TelegramAdapterChatLike;
   readonly from?: TelegramAdapterUserLike;
@@ -65,6 +69,13 @@ export interface TelegramAdapterContextLike extends TypingTargetLike {
   };
   readonly match?: string | RegExpMatchArray;
   readonly callbackQuery?: TelegramAdapterCallbackQueryLike;
+  readonly api?: {
+    readonly getChatMember?: (
+      chatId: number | string,
+      userId: number,
+    ) => Promise<TelegramChatMemberLike>;
+  };
+  getChatMember?(userId: number): Promise<TelegramChatMemberLike>;
   reply?(text: string, other?: TelegramReplyOptions): Promise<unknown>;
   editMessageText?(
     text: string,
@@ -117,6 +128,84 @@ export interface TelegramAttachOptions {
 
 const APPROVAL_APPROVE_PREFIX = "vybeai:approve:";
 const APPROVAL_DENY_PREFIX = "vybeai:deny:";
+const APPROVAL_META_TTL_MS = 15 * 60 * 1000;
+const DEFAULT_DENY_MESSAGE =
+  "Only the requester or a chat admin can approve this action.";
+
+interface TelegramApprovalMeta {
+  readonly requesterId?: string;
+  readonly expiresAt: number;
+}
+
+const approvalMeta = new Map<string, TelegramApprovalMeta>();
+
+function pruneExpiredApprovals(now = Date.now()): void {
+  for (const [id, entry] of approvalMeta) {
+    if (now > entry.expiresAt) {
+      approvalMeta.delete(id);
+    }
+  }
+}
+
+function recordApprovalMeta(
+  approvals: readonly AIToolApprovalRequest[],
+  requesterId: string | undefined,
+): void {
+  if (approvals.length === 0) return;
+  const now = Date.now();
+  pruneExpiredApprovals(now);
+  const expiresAt = now + APPROVAL_META_TTL_MS;
+  for (const approval of approvals) {
+    approvalMeta.set(approval.id, { requesterId, expiresAt });
+  }
+}
+
+function getApprovalMeta(approvalId: string): TelegramApprovalMeta | undefined {
+  const now = Date.now();
+  pruneExpiredApprovals(now);
+  return approvalMeta.get(approvalId);
+}
+
+async function isChatAdmin(ctx: TelegramAdapterContextLike): Promise<boolean> {
+  const rawUserId = ctx.from?.id;
+  if (rawUserId === undefined) return false;
+  const numericUserId =
+    typeof rawUserId === "number"
+      ? rawUserId
+      : typeof rawUserId === "string" && rawUserId.trim() !== ""
+        ? Number(rawUserId)
+        : Number.NaN;
+  if (!Number.isFinite(numericUserId)) return false;
+
+  try {
+    let member: TelegramChatMemberLike | undefined;
+    if (typeof ctx.getChatMember === "function") {
+      member = await ctx.getChatMember(numericUserId);
+    } else {
+      const chatId = ctx.chat?.id ?? ctx.callbackQuery?.message?.chat?.id;
+      if (chatId !== undefined && typeof ctx.api?.getChatMember === "function") {
+        member = await ctx.api.getChatMember(chatId, numericUserId);
+      }
+    }
+    return member?.status === "administrator" || member?.status === "creator";
+  } catch {
+    return false;
+  }
+}
+
+async function denyUnauthorizedCallback(
+  ctx: TelegramAdapterContextLike,
+): Promise<void> {
+  if (typeof ctx.answerCallbackQuery !== "function") return;
+  try {
+    await ctx.answerCallbackQuery({
+      text: DEFAULT_DENY_MESSAGE,
+      show_alert: true,
+    });
+  } catch {
+    await ctx.answerCallbackQuery().catch(() => {});
+  }
+}
 
 function formatUserName(user: TelegramAdapterUserLike | undefined): string | undefined {
   if (!user) return undefined;
@@ -294,6 +383,12 @@ export async function replyToTelegram(
   if (chunks.length === 0) return reply;
 
   const replyMarkup = buildInlineKeyboard(reply.pendingApprovals);
+  if (replyMarkup) {
+    recordApprovalMeta(
+      reply.pendingApprovals,
+      ctx.from?.id !== undefined ? String(ctx.from.id) : undefined,
+    );
+  }
 
   for (let i = 0; i < chunks.length; i++) {
     const isLast = i === chunks.length - 1;
@@ -381,6 +476,10 @@ export function attachTelegram(
       return;
     }
 
+    const requesterId =
+      ctx.from?.id !== undefined ? String(ctx.from.id) : undefined;
+    const meta = getApprovalMeta(parsed.approvalId);
+
     if (options?.canApprove) {
       const permitted = await options.canApprove(ctx, parsed.approvalId);
       if (!permitted) {
@@ -388,6 +487,19 @@ export function attachTelegram(
           text: "You are not allowed to approve this action.",
           show_alert: true,
         });
+        return;
+      }
+    } else {
+      const chatType =
+        ctx.chat?.type ?? ctx.callbackQuery?.message?.chat?.type;
+      const isPrivate = chatType === "private";
+      const isRequester = Boolean(
+        requesterId && meta?.requesterId && requesterId === meta.requesterId,
+      );
+      const isAdmin =
+        isPrivate || isRequester ? true : await isChatAdmin(ctx);
+      if (!isPrivate && !isRequester && !isAdmin) {
+        await denyUnauthorizedCallback(ctx);
         return;
       }
     }
@@ -403,7 +515,7 @@ export function attachTelegram(
       thread,
       approvals: [{ id: parsed.approvalId, approved: parsed.approved }],
       user: {
-        id: String(ctx.from?.id ?? "unknown"),
+        id: requesterId ?? "unknown",
         name: formatUserName(ctx.from),
       },
       locale: ctx.from?.language_code,
@@ -414,6 +526,8 @@ export function attachTelegram(
       },
     });
 
+    approvalMeta.delete(parsed.approvalId);
+
     await ctx.answerCallbackQuery?.();
 
     const chunks = resolveReplyChunks(reply);
@@ -422,6 +536,12 @@ export function attachTelegram(
         ? chunks
         : [parsed.approved ? "Approved." : "Denied."];
     const nextMarkup = buildInlineKeyboard(reply.pendingApprovals);
+    if (nextMarkup) {
+      recordApprovalMeta(
+        reply.pendingApprovals,
+        meta?.requesterId ?? requesterId,
+      );
+    }
 
     const first = safeChunks[0];
     const firstOpts: TelegramReplyOptions | undefined =

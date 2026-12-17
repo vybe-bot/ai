@@ -24,7 +24,7 @@ helperBot.register(client);
 // Option 2: Custom assistant attached directly via discord.attach
 const customAssistant = createAssistant({
   persona: "You are a concise, friendly Discord helper.",
-  model: { tier: "smart", fallback: ["fast"] },
+  model: { tier: "fast" },
   store,
   memory: { scope: "channel", window: 30, profile: true },
   guards: ["promptInjection", "scrubSystemPrompt"],
