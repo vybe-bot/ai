@@ -1,205 +1,160 @@
-import { mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { ModelMessage } from "ai";
+import {
+  createMemoryV2,
+  type AIMemoryV2,
+  type AIMemoryV2Options,
+} from "./memory-v2.js";
+import type { StoredMessage } from "./store/index.js";
+import {
+  _closeAllCachedDatabasesForTest,
+  _getCachedDatabaseCount,
+  _resetInMemoryWarningStateForTest,
+  getCachedDatabase,
+  warnInMemoryFallbackOnce,
+} from "./store/sqlite-cache.js";
+import {
+  createSqliteStoreFromDb,
+  type InternalSqliteStore,
+} from "./store/sqlite.js";
 import type { AIMemory, AIMemoryOptions, AIMessage } from "./types.js";
 
 const DEFAULT_MAX_MESSAGES = 20;
 
-interface StoredTurn {
-  readonly role: "user" | "assistant";
-  readonly content: string;
-}
-
-interface MemoryStore {
-  list(conversationId: string): StoredTurn[];
-  append(conversationId: string, turns: readonly StoredTurn[]): void;
-  replace(conversationId: string, turns: readonly StoredTurn[]): void;
+interface SyncMemoryBacking {
+  list(conversationId: string): StoredMessage[];
+  append(conversationId: string, msgs: readonly StoredMessage[]): void;
+  replace(conversationId: string, msgs: readonly StoredMessage[]): void;
   clear(conversationId: string): void;
-  close(): void;
+  migrateIfNeeded?(conversationId: string): void;
 }
 
-const cachedDatabases = new Map<string, DatabaseSync>();
-const cachedStores = new Map<string, MemoryStore>();
-let exitHookRegistered = false;
-let warnedInMemoryFallback = false;
+const inMemoryThreads = new Map<string, StoredMessage[]>();
 
-function ensureExitHook(): void {
-  if (exitHookRegistered) return;
-  exitHookRegistered = true;
-  process.once("exit", () => {
-    for (const db of cachedDatabases.values()) {
-      try {
-        db.close();
-      } catch {
-        // Ignore errors during process exit.
+const inMemoryBacking: SyncMemoryBacking = {
+  list(conversationId) {
+    return [...(inMemoryThreads.get(conversationId) ?? [])];
+  },
+  append(conversationId, msgs) {
+    const existing = inMemoryThreads.get(conversationId) ?? [];
+    existing.push(...msgs);
+    inMemoryThreads.set(conversationId, existing);
+  },
+  replace(conversationId, msgs) {
+    inMemoryThreads.set(conversationId, [...msgs]);
+  },
+  clear(conversationId) {
+    inMemoryThreads.delete(conversationId);
+  },
+};
+
+function migrateLegacy10Conversation(
+  store: InternalSqliteStore,
+  legacyDbPath: string,
+  conversationId: string,
+): void {
+  const metaKey = `migrated_1_0:${conversationId}`;
+  if (store.getMetaSync(metaKey) === "1") {
+    return;
+  }
+  if (!existsSync(legacyDbPath)) {
+    store.setMetaSync(metaKey, "1");
+    return;
+  }
+
+  let legacyDb: DatabaseSync | undefined;
+  try {
+    legacyDb = new DatabaseSync(legacyDbPath, { readOnly: true });
+    const tableExists = legacyDb
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'vybebot_ai_memory'",
+      )
+      .get();
+    if (tableExists) {
+      const rows = legacyDb
+        .prepare(
+          "SELECT role, content, created_at FROM vybebot_ai_memory WHERE conversation_id = ? ORDER BY id ASC",
+        )
+        .all(conversationId) as Array<{
+        role: "user" | "assistant";
+        content: string;
+        created_at: number;
+      }>;
+      if (rows.length > 0 && store.loadSync(conversationId).length === 0) {
+        store.appendSync(
+          conversationId,
+          rows.map((r) => ({
+            message: { role: r.role, content: r.content } as ModelMessage,
+            createdAt: r.created_at,
+          })),
+        );
       }
     }
-    cachedDatabases.clear();
-    cachedStores.clear();
-  });
-}
-
-export function getCachedDatabase(filePath: string): DatabaseSync {
-  const resolved = resolve(filePath);
-  const existing = cachedDatabases.get(resolved);
-  if (existing) return existing;
-
-  ensureExitHook();
-  const db = new DatabaseSync(resolved);
-  cachedDatabases.set(resolved, db);
-  return db;
-}
-
-export function _closeCachedMemoryDatabasesForTest(): void {
-  for (const db of cachedDatabases.values()) {
-    try {
-      db.close();
-    } catch {
-      // Ignore close errors in tests.
-    }
+    store.setMetaSync(metaKey, "1");
+  } finally {
+    legacyDb?.close();
   }
-  cachedDatabases.clear();
-  cachedStores.clear();
 }
 
-export function _resetInMemoryWarningForTest(): void {
-  warnedInMemoryFallback = false;
+function getSqliteBacking(dir: string): SyncMemoryBacking {
+  mkdirSync(dir, { recursive: true });
+  const newDbPath = join(dir, "vybebot-ai.sqlite");
+  const legacyDbPath = join(dir, "vybebot-ai-memory.sqlite");
+  const db = getCachedDatabase(newDbPath);
+  const store = createSqliteStoreFromDb(db);
+
+  return {
+    list: (id) => store.loadSync(id),
+    append: (id, msgs) => store.appendSync(id, msgs),
+    replace: (id, msgs) => store.replaceSync(id, msgs),
+    clear: (id) => store.clearSync(id),
+    migrateIfNeeded: (id) =>
+      migrateLegacy10Conversation(store, legacyDbPath, id),
+  };
 }
 
-export function _getCachedDatabaseCountForTest(): number {
-  return cachedDatabases.size;
+function extractTextContent(msg: ModelMessage): string {
+  if (typeof msg.content === "string") return msg.content;
+  if (Array.isArray(msg.content)) {
+    return msg.content
+      .map((part) => {
+        if (part.type === "text") return part.text;
+        return JSON.stringify(part);
+      })
+      .join("");
+  }
+  return "";
 }
 
-function estimateTokens(text: string): number {
+function estimateTokens(msg: ModelMessage): number {
+  const text = extractTextContent(msg);
   return Math.max(1, Math.ceil(text.length / 4));
 }
 
-function createInMemoryStore(): MemoryStore {
-  const conversations = new Map<string, StoredTurn[]>();
-  return {
-    list(conversationId) {
-      return [...(conversations.get(conversationId) ?? [])];
-    },
-    append(conversationId, turns) {
-      const existing = conversations.get(conversationId) ?? [];
-      existing.push(...turns);
-      conversations.set(conversationId, existing);
-    },
-    replace(conversationId, turns) {
-      conversations.set(conversationId, [...turns]);
-    },
-    clear(conversationId) {
-      conversations.delete(conversationId);
-    },
-    close() {
-      // No-op for in-memory store.
-    },
-  };
-}
-
-function getSqliteStore(filePath: string): MemoryStore {
-  const resolved = resolve(filePath);
-  const existingStore = cachedStores.get(resolved);
-  if (existingStore) return existingStore;
-
-  const database = getCachedDatabase(resolved);
-  database.exec(`
-    PRAGMA busy_timeout = 5000;
-    PRAGMA journal_mode = WAL;
-    PRAGMA synchronous = NORMAL;
-    CREATE TABLE IF NOT EXISTS vybebot_ai_memory (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      conversation_id TEXT NOT NULL,
-      role TEXT NOT NULL,
-      content TEXT NOT NULL,
-      created_at INTEGER NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS vybebot_ai_memory_conv_idx
-      ON vybebot_ai_memory(conversation_id, id);
-  `);
-
-  const selectStmt = database.prepare(
-    "SELECT role, content FROM vybebot_ai_memory WHERE conversation_id = ? ORDER BY id ASC",
-  );
-  const insertStmt = database.prepare(
-    "INSERT INTO vybebot_ai_memory (conversation_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-  );
-  const deleteStmt = database.prepare(
-    "DELETE FROM vybebot_ai_memory WHERE conversation_id = ?",
-  );
-
-  const store: MemoryStore = {
-    list(conversationId) {
-      const rows = selectStmt.all(conversationId) as Array<{
-        role: "user" | "assistant";
-        content: string;
-      }>;
-      return rows.map((row) => ({ role: row.role, content: row.content }));
-    },
-    append(conversationId, turns) {
-      const now = Date.now();
-      database.exec("BEGIN");
-      try {
-        for (const turn of turns) {
-          insertStmt.run(conversationId, turn.role, turn.content, now);
-        }
-        database.exec("COMMIT");
-      } catch (error) {
-        database.exec("ROLLBACK");
-        throw error;
-      }
-    },
-    replace(conversationId, turns) {
-      const now = Date.now();
-      database.exec("BEGIN");
-      try {
-        deleteStmt.run(conversationId);
-        for (const turn of turns) {
-          insertStmt.run(conversationId, turn.role, turn.content, now);
-        }
-        database.exec("COMMIT");
-      } catch (error) {
-        database.exec("ROLLBACK");
-        throw error;
-      }
-    },
-    clear(conversationId) {
-      deleteStmt.run(conversationId);
-    },
-    close() {
-      // Cached connection stays open until process exit.
-    },
-  };
-
-  cachedStores.set(resolved, store);
-  return store;
-}
-
-function trimTurns(
-  turns: readonly StoredTurn[],
+function trimStoredMessages(
+  rows: readonly StoredMessage[],
   options: {
     readonly maxMessages?: number;
     readonly maxTokens?: number;
     readonly reservedTokens?: number;
   },
-): StoredTurn[] {
+): StoredMessage[] {
   const maxMessages = options.maxMessages ?? DEFAULT_MAX_MESSAGES;
-  let trimmed = maxMessages > 0 ? turns.slice(-maxMessages) : [];
+  let trimmed = maxMessages > 0 ? rows.slice(-maxMessages) : [];
 
   if (options.maxTokens !== undefined && options.maxTokens > 0) {
     const budget = Math.max(0, options.maxTokens - (options.reservedTokens ?? 0));
     let total = 0;
-    const kept: StoredTurn[] = [];
+    const kept: StoredMessage[] = [];
     for (let i = trimmed.length - 1; i >= 0; i--) {
-      const turn = trimmed[i];
-      const cost = estimateTokens(turn.content);
-      if (kept.length > 0 && total + cost > budget) {
-        break;
-      }
+      const row = trimmed[i];
+      const cost = estimateTokens(row.message);
       if (total + cost > budget) {
         break;
       }
-      kept.unshift(turn);
+      kept.unshift(row);
       total += cost;
     }
     trimmed = kept;
@@ -208,29 +163,32 @@ function trimTurns(
   return trimmed;
 }
 
-const sharedInMemoryStore = createInMemoryStore();
-
-export function warnInMemoryFallbackOnce(): void {
-  if (warnedInMemoryFallback) return;
-  warnedInMemoryFallback = true;
-  console.warn(
-    "[@vybebot/ai] PERSISTENT_DATA_DIR is unset; conversation memory is in RAM and will be lost on restart.",
-  );
+function toLegacyAIMessage(msg: ModelMessage): AIMessage | null {
+  if (msg.role === "user") {
+    return { role: "user", content: extractTextContent(msg) };
+  }
+  if (msg.role === "assistant") {
+    return { role: "assistant", content: extractTextContent(msg) };
+  }
+  if (msg.role === "system") {
+    return { role: "system", content: extractTextContent(msg) };
+  }
+  return null;
 }
 
-export function createMemory(
+function createLegacyMemory(
   conversationId: string,
   options: AIMemoryOptions = {},
 ): AIMemory {
   const dir = options.persistentDataDir ?? process.env.PERSISTENT_DATA_DIR;
-  let store: MemoryStore;
+  let backing: SyncMemoryBacking;
 
   if (dir && dir.trim()) {
-    mkdirSync(dir, { recursive: true });
-    store = getSqliteStore(join(dir, "vybebot-ai-memory.sqlite"));
+    backing = getSqliteBacking(dir.trim());
+    backing.migrateIfNeeded?.(conversationId);
   } else {
     warnInMemoryFallbackOnce();
-    store = sharedInMemoryStore;
+    backing = inMemoryBacking;
   }
 
   let pendingUserText: string | undefined;
@@ -238,18 +196,17 @@ export function createMemory(
   return {
     with(userText) {
       pendingUserText = userText;
-      const history = store.list(conversationId);
+      const history = backing.list(conversationId);
       const reservedTokens =
-        (options.system ? estimateTokens(options.system) : 0) +
-        estimateTokens(userText);
+        (options.system ? Math.max(1, Math.ceil(options.system.length / 4)) : 0) +
+        Math.max(1, Math.ceil(userText.length / 4));
 
-      // Reserve one slot in maxMessages for the incoming user message.
       const historyLimit =
         options.maxMessages !== undefined
           ? Math.max(0, options.maxMessages - 1)
           : Math.max(0, DEFAULT_MAX_MESSAGES - 1);
 
-      const keptHistory = trimTurns(history, {
+      const keptHistory = trimStoredMessages(history, {
         maxMessages: historyLimit,
         maxTokens: options.maxTokens,
         reservedTokens,
@@ -259,42 +216,66 @@ export function createMemory(
       if (options.system) {
         messages.push({ role: "system", content: options.system });
       }
-      for (const turn of keptHistory) {
-        messages.push({ role: turn.role, content: turn.content });
+      for (const row of keptHistory) {
+        const legacy = toLegacyAIMessage(row.message);
+        if (legacy) messages.push(legacy);
       }
       messages.push({ role: "user", content: userText });
       return messages;
     },
 
     save(result) {
-      const assistantText = typeof result === "string" ? result : result.text;
-      const toAdd: StoredTurn[] = [];
+      const toAdd: StoredMessage[] = [];
       if (pendingUserText !== undefined) {
-        toAdd.push({ role: "user", content: pendingUserText });
+        toAdd.push({
+          message: { role: "user", content: pendingUserText },
+          createdAt: Date.now(),
+        });
         pendingUserText = undefined;
       }
-      toAdd.push({ role: "assistant", content: assistantText });
 
-      const current = [...store.list(conversationId), ...toAdd];
-      const reservedTokens = options.system ? estimateTokens(options.system) : 0;
-      const trimmed = trimTurns(current, {
+      if (
+        typeof result === "object" &&
+        result !== null &&
+        "messages" in result &&
+        Array.isArray((result as { messages?: unknown }).messages)
+      ) {
+        const resultMsgs = (result as { messages: readonly ModelMessage[] }).messages;
+        for (const msg of resultMsgs) {
+          if (msg.role !== "system") {
+            toAdd.push({ message: msg, createdAt: Date.now() });
+          }
+        }
+      } else {
+        const assistantText = typeof result === "string" ? result : result.text;
+        toAdd.push({
+          message: { role: "assistant", content: assistantText },
+          createdAt: Date.now(),
+        });
+      }
+
+      const current = [...backing.list(conversationId), ...toAdd];
+      const reservedTokens = options.system
+        ? Math.max(1, Math.ceil(options.system.length / 4))
+        : 0;
+      const trimmed = trimStoredMessages(current, {
         maxMessages: options.maxMessages,
         maxTokens: options.maxTokens,
         reservedTokens,
       });
-      store.replace(conversationId, trimmed);
+      backing.replace(conversationId, trimmed);
     },
 
     clear() {
       pendingUserText = undefined;
-      store.clear(conversationId);
+      backing.clear(conversationId);
     },
 
     messages() {
-      return store.list(conversationId).map((turn) => ({
-        role: turn.role,
-        content: turn.content,
-      }));
+      return backing
+        .list(conversationId)
+        .map((row) => toLegacyAIMessage(row.message))
+        .filter((m): m is AIMessage => m !== null);
     },
 
     close() {
@@ -302,3 +283,22 @@ export function createMemory(
     },
   };
 }
+
+export function createMemory(
+  conversationId: string,
+  options?: AIMemoryOptions,
+): AIMemory;
+export function createMemory(options: AIMemoryV2Options): AIMemoryV2;
+export function createMemory(
+  idOrOptions: string | AIMemoryV2Options,
+  options?: AIMemoryOptions,
+): AIMemory | AIMemoryV2 {
+  if (typeof idOrOptions === "string") {
+    return createLegacyMemory(idOrOptions, options);
+  }
+  return createMemoryV2(idOrOptions);
+}
+
+export const _closeCachedMemoryDatabasesForTest = _closeAllCachedDatabasesForTest;
+export const _resetInMemoryWarningForTest = _resetInMemoryWarningStateForTest;
+export const _getCachedDatabaseCountForTest = _getCachedDatabaseCount;

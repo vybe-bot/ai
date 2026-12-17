@@ -49,6 +49,7 @@ try {
       import {
         ai,
         createAI,
+        createMemory,
         defineTool,
         getAIConfig,
         isAIUnavailable,
@@ -56,7 +57,15 @@ try {
         AI_UNAVAILABLE_MESSAGE,
         AIConfigError,
         AIRequestError,
+        memoryStore,
+        sqliteStore,
       } from "@vybebot/ai";
+
+      assert.equal(typeof memoryStore, "function");
+      assert.equal(typeof sqliteStore, "function");
+      const v2mem = createMemory({ store: memoryStore(), thread: "t1", user: "u1" });
+      await v2mem.append([{ role: "user", content: "hi" }], { author: { id: "u1", name: "User" } });
+      assert.equal((await v2mem.load()).length, 1);
 
       assert.equal(typeof defineTool, "function");
       import { vybe, createVybeModels } from "@vybebot/ai/models";

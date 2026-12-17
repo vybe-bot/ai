@@ -14,9 +14,34 @@ export {
   setAIErrorHandler,
 } from "./errors.js";
 export { createMemory } from "./memory.js";
+export {
+  createMemoryV2,
+  withThreadLock,
+  type AIMemoryAuthor,
+  type AIMemoryCompactOptions,
+  type AIMemoryLoadOptions,
+  type AIMemoryProfileOptions,
+  type AIMemoryV2,
+  type AIMemoryV2Options,
+} from "./memory-v2.js";
 export { BUILT_IN_PROVIDERS, getAIConfig } from "./providers.js";
 export { defineTool } from "./schema.js";
 export { splitMessage } from "./split.js";
+export type {
+  AIStore,
+  AIStoreDocs,
+  AIStoreMessages,
+  AIStoreMeta,
+  AIStoreProfiles,
+  AIStoreUsage,
+  StoredChunkInput,
+  StoredChunkMatch,
+  StoredDocument,
+  StoredMessage,
+  UsageRecord,
+} from "./store/index.js";
+export { memoryStore } from "./store/memory-store.js";
+export { sqliteStore, type SqliteStoreOptions } from "./store/sqlite.js";
 export type {
   AIChatOptions,
   AIChatResult,

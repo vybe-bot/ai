@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.1.0] - Unreleased
 
 ### Added
+- L2 `AIStore` interface with `sqliteStore({ path?, db? })` (WAL mode, versioned `ai_meta` migrations) and `memoryStore()`.
+- L2 `createMemory({ store, thread, user, window, maxTokens, compact, profile })` (v2) with shared-channel speaker names, full `ModelMessage` & tool call persistence, background compaction, per-user profiles (`profileTool()`, `profileText()`), and per-thread `lock(fn)`.
+- Automatic one-time lazy migration from legacy 1.0 `vybebot-ai-memory.sqlite` into `vybebot-ai.sqlite`.
 - L1 primitives extended: `ai.object({ schema })` with one-shot validation repair retry, `ai.classify(text, labels)`, `defineTool({ schema, needsApproval, execute })` with Standard Schema (Zod 3.24+/4, Valibot, ArkType) or JSON Schema support, `needsApproval` / `approvals` round-trip in `ai.run()`, `messages` on `AIChatResult` and `AIRunResult`, `ModelMessage` input support, `use` middleware on `createAI` and per-call options, and tier/L0 `LanguageModel` input in `model`.
 - L0 `@vybebot/ai/models` (`vybe.model`, `vybe.embeddingModel`, `vybe.credentials`, `vybe.models` with 5-minute caching) and model fallback chains (`{ fallback }`).
 - `@vybebot/ai/core` re-exporting supported `ai` (`~7.1.5`) functions and types (`generateText`, `streamText`, `Output`, `ToolLoopAgent`, `wrapLanguageModel`, etc.).
