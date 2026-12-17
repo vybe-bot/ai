@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import type { ModelMessage } from "ai";
 import type { AIStore, StoredMessage } from "./index.js";
 import { createSqliteDocsStore } from "./sqlite-docs.js";
@@ -84,6 +84,67 @@ export function initSqliteStoreSchema(db: DatabaseSync): void {
   }
 }
 
+const U8_MARKER = "__vybebot_u8";
+
+function encodeMessageValue(value: unknown): unknown {
+  if (value instanceof Uint8Array) {
+    return {
+      [U8_MARKER]: Buffer.from(
+        value.buffer,
+        value.byteOffset,
+        value.byteLength,
+      ).toString("base64"),
+    };
+  }
+  if (Array.isArray(value)) {
+    return value.map(encodeMessageValue);
+  }
+  if (value !== null && typeof value === "object") {
+    if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
+      return value;
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v !== undefined) {
+        out[k] = encodeMessageValue(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function decodeMessageValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(decodeMessageValue);
+  }
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record);
+    if (
+      keys.length === 1 &&
+      keys[0] === U8_MARKER &&
+      typeof record[U8_MARKER] === "string"
+    ) {
+      return new Uint8Array(Buffer.from(record[U8_MARKER], "base64"));
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(record)) {
+      out[k] = decodeMessageValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function serializeMessage(message: ModelMessage): string {
+  return JSON.stringify(encodeMessageValue(message));
+}
+
+function deserializeMessage(json: string): ModelMessage {
+  return decodeMessageValue(JSON.parse(json)) as ModelMessage;
+}
+
 export interface InternalSqliteStore extends AIStore {
   readonly database: DatabaseSync;
   loadSync(thread: string, limit?: number): StoredMessage[];
@@ -138,7 +199,7 @@ export function createSqliteStoreFromDb(db: DatabaseSync): InternalSqliteStore {
       id: r.id,
       ...(r.author_id !== null ? { authorId: r.author_id } : {}),
       ...(r.author_name !== null ? { authorName: r.author_name } : {}),
-      message: JSON.parse(r.message_json) as ModelMessage,
+      message: deserializeMessage(r.message_json),
       isSummary: r.is_summary === 1,
       createdAt: r.created_at,
     }));
@@ -163,7 +224,7 @@ export function createSqliteStoreFromDb(db: DatabaseSync): InternalSqliteStore {
           thread,
           msg.authorId ?? null,
           msg.authorName ?? null,
-          JSON.stringify(msg.message),
+          serializeMessage(msg.message),
           msg.isSummary ? 1 : 0,
           msg.createdAt ?? now,
         );
@@ -185,7 +246,7 @@ export function createSqliteStoreFromDb(db: DatabaseSync): InternalSqliteStore {
           thread,
           msg.authorId ?? null,
           msg.authorName ?? null,
-          JSON.stringify(msg.message),
+          serializeMessage(msg.message),
           msg.isSummary ? 1 : 0,
           msg.createdAt ?? now,
         );
@@ -267,9 +328,10 @@ export function sqliteStore(options: SqliteStoreOptions = {}): AIStore {
 
   const explicitPath = options.path?.trim();
   if (explicitPath) {
-    if (explicitPath !== ":memory:") {
-      mkdirSync(dirname(explicitPath), { recursive: true });
+    if (explicitPath === ":memory:") {
+      return createSqliteStoreFromDb(new DatabaseSync(":memory:"));
     }
+    mkdirSync(dirname(explicitPath), { recursive: true });
     const db = getCachedDatabase(explicitPath);
     return createSqliteStoreFromDb(db);
   }

@@ -28,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - One-time warning when `PERSISTENT_DATA_DIR` is unset and conversation memory falls back to RAM.
 
 ### Fixed
+- Multi-provider `AI_PROVIDERS` key resolution no longer shares an explicit `apiKey` across secondary providers, and Groq/Together vision defaults were updated to active models.
+- Standard Schema `.transform()` outputs in `defineTool()` and `ai.object()` are preserved without revalidation against input schemas, and `providerMetadata` is exposed on `AIChatResult`, `AIStreamResult`, and `AIRunStep`.
+- Streaming `redactSecrets()` and `scrubSystemPrompt()` guards now buffer across chunk and text-part boundaries, and `tokenBudget()` trims orphaned leading `tool` messages cleanly.
+- Discord `recent_messages` now requires both `ViewChannel` and `ReadMessageHistory` when `member` is passed (`serverHelper` omits `"messages"` when `member` is unavailable), and `moderator` supports chained tool approvals.
+- `sqliteStore({ path: ":memory:" })` opens an isolated in-memory database and preserves `Uint8Array` image parts; `createMemory` v2 releases the thread lock during background summarization, handles concurrent appends safely, and trims single orphaned `tool` messages; legacy `memory.save()` falls back to `result.text` when `messages` is empty; `createKnowledge` checks net replacement bytes and applies metadata filters before capping `topK`.
 - Knowledge search now matches CJK (Japanese, Chinese, Korean) queries via a synced FTS5 `trigram` index and short-token `LIKE` fallback in SQLite (plus CJK substring matching in `memoryStore()`).
 - Discord and Telegram approval buttons now restrict approval by default to the original requester or a server manager (`ManageGuild`/`Administrator` on Discord, chat admin/private chat on Telegram) unless an explicit `canApprove` handler is provided.
 - Fallback warnings are rate-limited to once per model pair per 60 seconds, and models returning `model_unavailable` are skipped for 60 seconds when fallback alternatives exist.

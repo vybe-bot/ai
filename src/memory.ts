@@ -234,17 +234,19 @@ function createLegacyMemory(
         pendingUserText = undefined;
       }
 
-      if (
+      const resultMsgs =
         typeof result === "object" &&
         result !== null &&
         "messages" in result &&
         Array.isArray((result as { messages?: unknown }).messages)
-      ) {
-        const resultMsgs = (result as { messages: readonly ModelMessage[] }).messages;
+          ? (result as { messages: readonly ModelMessage[] }).messages.filter(
+              (msg) => msg.role !== "system",
+            )
+          : [];
+
+      if (resultMsgs.length > 0) {
         for (const msg of resultMsgs) {
-          if (msg.role !== "system") {
-            toAdd.push({ message: msg, createdAt: Date.now() });
-          }
+          toAdd.push({ message: msg, createdAt: Date.now() });
         }
       } else {
         const assistantText = typeof result === "string" ? result : result.text;

@@ -257,6 +257,58 @@ describe("L2 guards", () => {
       const text = await result.text;
       expect(text).toBe("Here is the token: [REDACTED] and email [REDACTED] end.");
     });
+
+    it("masks secrets split across multiple text part IDs and hold-back boundaries", async () => {
+      const parts: LanguageModelV4StreamPart[] = [
+        { type: "stream-start", warnings: [] },
+        { type: "text-start", id: "t1" },
+        { type: "text-delta", id: "t1", delta: `${"word ".repeat(45)}Bearer ` },
+        { type: "text-end", id: "t1" },
+        { type: "text-start", id: "t2" },
+        { type: "text-delta", id: "t2", delta: "jwt-secret-token-987654 and sk-ant-" },
+        { type: "text-end", id: "t2" },
+        { type: "text-start", id: "t3" },
+        { type: "text-delta", id: "t3", delta: "api03-abcdef1234567890 done." },
+        { type: "text-end", id: "t3" },
+        {
+          type: "finish",
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: {
+            inputTokens: { total: 5, noCache: 5, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 5, text: 5, reasoning: 0 },
+          },
+        },
+      ];
+      const multiIdModel: LanguageModelV4 = {
+        specificationVersion: "v4",
+        provider: "mock",
+        modelId: "mock-model",
+        supportedUrls: {},
+        async doGenerate() {
+          throw new Error("not used");
+        },
+        async doStream() {
+          return {
+            stream: new ReadableStream({
+              start(controller) {
+                for (const p of parts) controller.enqueue(p);
+                controller.close();
+              },
+            }),
+          };
+        },
+      };
+
+      const wrapped = wrapLanguageModel({
+        model: multiIdModel,
+        middleware: redactSecrets(),
+      });
+
+      const res = streamText({ model: wrapped, prompt: "hi" });
+      expect(await res.text).toBe(
+        `${"word ".repeat(45)}Bearer [REDACTED] and [REDACTED] done.`,
+      );
+    });
   });
 
   describe("scrubSystemPrompt", () => {
@@ -325,6 +377,84 @@ describe("L2 guards", () => {
       });
       const text = await result.text;
       expect(text).toBe("Prefix: [REDACTED] suffix.");
+    });
+
+    it("scrubs and blocks leaked spans split across multiple text part IDs", async () => {
+      const makeMultiIdModel = (parts: LanguageModelV4StreamPart[]): LanguageModelV4 => ({
+        specificationVersion: "v4",
+        provider: "mock",
+        modelId: "mock-model",
+        supportedUrls: {},
+        async doGenerate() {
+          throw new Error("not used");
+        },
+        async doStream() {
+          return {
+            stream: new ReadableStream({
+              start(controller) {
+                for (const p of parts) controller.enqueue(p);
+                controller.close();
+              },
+            }),
+          };
+        },
+      });
+
+      const finishPart: LanguageModelV4StreamPart = {
+        type: "finish",
+        finishReason: { unified: "stop", raw: "stop" },
+        usage: {
+          inputTokens: { total: 5, noCache: 5, cacheRead: 0, cacheWrite: 0 },
+          outputTokens: { total: 5, text: 5, reasoning: 0 },
+        },
+      };
+
+      const redactModel = makeMultiIdModel([
+        { type: "stream-start", warnings: [] },
+        { type: "text-start", id: "t1" },
+        { type: "text-delta", id: "t1", delta: `Intro: ${secretSystem.slice(0, 22)}` },
+        { type: "text-end", id: "t1" },
+        { type: "text-start", id: "t2" },
+        { type: "text-delta", id: "t2", delta: `${secretSystem.slice(22, 60)} outro.` },
+        { type: "text-end", id: "t2" },
+        finishPart,
+      ]);
+
+      const redactedRes = streamText({
+        model: wrapLanguageModel({
+          model: redactModel,
+          middleware: scrubSystemPrompt({ minSpan: 40, action: "redact" }),
+        }),
+        system: secretSystem,
+        prompt: "hi",
+      });
+      expect(await redactedRes.text).toBe("Intro: [REDACTED] outro.");
+
+      const blockModel = makeMultiIdModel([
+        { type: "stream-start", warnings: [] },
+        { type: "text-start", id: "t1" },
+        { type: "text-delta", id: "t1", delta: secretSystem.slice(0, 20) },
+        { type: "text-end", id: "t1" },
+        { type: "text-start", id: "t2" },
+        { type: "text-delta", id: "t2", delta: secretSystem.slice(20, 45) },
+        { type: "text-end", id: "t2" },
+        finishPart,
+      ]);
+
+      const blockedRes = streamText({
+        model: wrapLanguageModel({
+          model: blockModel,
+          middleware: scrubSystemPrompt({ minSpan: 40, action: "block" }),
+        }),
+        system: secretSystem,
+        prompt: "hi",
+      });
+      await expect(blockedRes.text).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof AIRequestError &&
+          err.reason === "bad_request" &&
+          err.code === "system_prompt_leak",
+      );
     });
   });
 
@@ -422,6 +552,76 @@ describe("L2 guards", () => {
         prompt: "hi",
       });
       expect(calls[1].maxOutputTokens).toBe(100);
+    });
+
+    it("drops leading orphaned role: tool messages when preceding assistant tool-call is trimmed, even if 1 message remains", async () => {
+      const { model, calls } = createMockModel({ text: "ok" });
+      const wrapped = wrapLanguageModel({
+        model,
+        middleware: tokenBudget({ maxInputTokens: 30 }),
+      });
+
+      await generateText({
+        model: wrapped,
+        system: "Sys", // ~1 token
+        messages: [
+          {
+            role: "assistant",
+            content: [
+              {
+                type: "tool-call",
+                toolCallId: "tc-1",
+                toolName: "lookup",
+                input: { query: "X".repeat(200) }, // > 50 tokens -> trimmed
+              },
+            ],
+          },
+          {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: "tc-1",
+                toolName: "lookup",
+                output: { type: "text", value: "ok" }, // small, would fit alone
+              },
+            ],
+          },
+        ],
+      });
+
+      expect(calls).toHaveLength(1);
+      expect(calls[0].prompt.map((m) => m.role)).toEqual(["system"]);
+
+      // Also when no system message exists and only the 1 tool message would remain
+      const wrappedTight = wrapLanguageModel({
+        model,
+        middleware: tokenBudget({ maxInputTokens: 25 }),
+      });
+      const transformed = await wrappedTight.specificationVersion;
+      expect(transformed).toBe("v4");
+
+      const mw = tokenBudget({ maxInputTokens: 25 });
+      const out = await mw.transformParams!({
+        type: "generate",
+        model,
+        params: {
+          prompt: [
+            {
+              role: "tool",
+              content: [
+                {
+                  type: "tool-result",
+                  toolCallId: "tc-only",
+                  toolName: "lookup",
+                  output: { type: "text", value: "ok" },
+                },
+              ],
+            },
+          ],
+        },
+      });
+      expect(out.prompt).toEqual([]);
     });
   });
 });

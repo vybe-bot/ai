@@ -132,4 +132,32 @@ describe("createMemory", () => {
       if (prev !== undefined) process.env.PERSISTENT_DATA_DIR = prev;
     }
   });
+
+  it("falls back to saving result.text when result.messages has no non-system messages", () => {
+    const dir = makeTempDir();
+    const mem = createMemory("conv-empty-msgs", { persistentDataDir: dir });
+
+    try {
+      mem.with("Hello");
+      mem.save({ text: "fallback reply", messages: [] });
+      expect(mem.messages()).toEqual([
+        { role: "user", content: "Hello" },
+        { role: "assistant", content: "fallback reply" },
+      ]);
+
+      mem.with("Only system in messages");
+      mem.save({
+        text: "second fallback",
+        messages: [{ role: "system", content: "ignored" }],
+      });
+      expect(mem.messages()).toEqual([
+        { role: "user", content: "Hello" },
+        { role: "assistant", content: "fallback reply" },
+        { role: "user", content: "Only system in messages" },
+        { role: "assistant", content: "second fallback" },
+      ]);
+    } finally {
+      mem.close();
+    }
+  });
 });

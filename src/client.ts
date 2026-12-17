@@ -27,7 +27,7 @@ import {
 import { createMemory } from "./memory.js";
 import { createVybeModels } from "./models.js";
 import { resolveAIConfig } from "./providers.js";
-import { isStandardSchema, toAISDKSchema, validateSchemaValue } from "./schema.js";
+import { toAISDKSchema } from "./schema.js";
 import { splitMessage } from "./split.js";
 import { SDK_VERSION } from "./version.js";
 import type {
@@ -235,12 +235,7 @@ function convertTools(
         description: def.description,
         inputSchema,
         ...needsApprovalOpt,
-        execute: async (input) => {
-          const validated = isStandardSchema(rawSchema)
-            ? await validateSchemaValue(rawSchema, input)
-            : input;
-          return exec(validated as Record<string, unknown>);
-        },
+        execute: async (input) => exec(input as Record<string, unknown>),
       });
     } else {
       result[name] = tool({
@@ -453,6 +448,9 @@ function createAIClientInternal(
         finishReason: result.finishReason,
         messages: (result.response?.messages ?? []) as ModelMessage[],
         raw: result.response,
+        ...(result.providerMetadata !== undefined
+          ? { providerMetadata: result.providerMetadata }
+          : {}),
       };
     } catch (error) {
       const mapped = mapAISDKError(error);
@@ -532,6 +530,9 @@ function createAIClientInternal(
       get finishReason() {
         return wrapPromise(result.finishReason);
       },
+      get providerMetadata() {
+        return wrapPromise(result.providerMetadata);
+      },
     };
   }
 
@@ -592,12 +593,8 @@ function createAIClientInternal(
           });
 
           totalUsage = addUsage(totalUsage, toUsage(res.usage));
-          const validated = await validateSchemaValue(
-            callOptions.schema,
-            res.output,
-          );
           return {
-            object: validated,
+            object: res.output,
             usage: totalUsage,
           };
         } catch (err) {
@@ -881,6 +878,9 @@ function createAIClientInternal(
         })),
         usage: toUsage(step.usage),
         finishReason: step.finishReason,
+        ...(step.providerMetadata !== undefined
+          ? { providerMetadata: step.providerMetadata }
+          : {}),
       }));
 
       const pendingApprovals: AIToolApprovalRequest[] = [];
@@ -894,7 +894,7 @@ function createAIClientInternal(
         }
       }
 
-      const responseMessages = (result.response?.messages ?? []) as ModelMessage[];
+      const responseMessages = (result.responseMessages ?? result.response?.messages ?? []) as ModelMessage[];
       const resultMessages: ModelMessage[] =
         pendingApprovals.length > 0
           ? [...sdkMessages, ...responseMessages]
