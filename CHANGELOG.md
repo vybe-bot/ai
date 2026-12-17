@@ -5,6 +5,42 @@ All notable changes to `@vybebot/ai` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-17
+
+### Added
+- Built-in agent `skill/` documentation (`SKILL.md` + `references/`, generated `api-reference.md`, and CI typecheck verification via `scripts/check-skill.mjs`).
+- L3 `@vybebot/ai/assistant`: `createAssistant(config)` orchestrating persona, model/fallback, memory v2, knowledge, tools, guards, limits, hooks, and outage-safe localized `respond()` / `resume()` flows.
+- L4 `@vybebot/ai/discord` (`discord.attach`, `discord.replyTo`) and `@vybebot/ai/telegram` (`telegram.attach`, `telegram.replyTo`) with structural typing, typing indicators, `allowedMentions: { parse: [] }` defaults, approval buttons / inline keyboards, and `/ask` command support.
+- L4 `@vybebot/ai/recipes`: `aiChannel`, `ticketSupport`, `serverHelper`, `moderator`, and `persona` ready-to-use bot recipes under 150 lines each.
+- L2 `guards` middlewares (`promptInjection`, `redactSecrets`, `scrubSystemPrompt`, `moderation`, `tokenBudget`) compatible with `wrapLanguageModel`, `createAI({ use })`, and per-call `use`.
+- L2 `budget({ store?, perUserDaily?, perGuildDaily?, perUserTokensDaily? })` backed by `ai_usage` in `AIStore`, plus `ai.credits()` tracking `X-VybeBot-Credits-Remaining` from gateway responses.
+- L2 platform helpers: `discordTools` & `discordSnapshot` (read-only, structurally typed), `telegramTools` & `createTelegramMessageCache`, `streamToMessage` (throttled edits & target-aware splitting), and `typing` indicator helper.
+- L2 `createKnowledge({ store, namespace, embeddings, chunk, maxBytes })` with heading/paragraph/size chunking, SQLite FTS5 BM25 + Float32 cosine hybrid Reciprocal Rank Fusion search, automatic keyword-only fallback on missing embedding models, 50 MB default namespace cap, and `asTool()`.
+- L2 `AIStore` interface with `sqliteStore({ path?, db? })` (WAL mode, versioned `ai_meta` migrations) and `memoryStore()`.
+- L2 `createMemory({ store, thread, user, window, maxTokens, compact, profile })` (v2) with shared-channel speaker names, full `ModelMessage` & tool call persistence, background compaction, per-user profiles (`profileTool()`, `profileText()`), and per-thread `lock(fn)`.
+- Automatic one-time lazy migration from legacy 1.0 `vybebot-ai-memory.sqlite` into `vybebot-ai.sqlite`.
+- L1 primitives extended: `ai.object({ schema })` with one-shot validation repair retry, `ai.classify(text, labels)`, `defineTool({ schema, needsApproval, execute })` with Standard Schema (Zod 3.24+/4, Valibot, ArkType) or JSON Schema support, `needsApproval` / `approvals` round-trip in `ai.run()`, `messages` on `AIChatResult` and `AIRunResult`, `ModelMessage` input support, `use` middleware on `createAI` and per-call options, and tier/L0 `LanguageModel` input in `model`.
+- L0 `@vybebot/ai/models` (`vybe.model`, `vybe.embeddingModel`, `vybe.credentials`, `vybe.models` with 5-minute caching) and model fallback chains (`{ fallback }`).
+- `@vybebot/ai/core` re-exporting supported `ai` (`~7.1.5`) functions and types (`generateText`, `streamText`, `Output`, `ToolLoopAgent`, `wrapLanguageModel`, etc.).
+- Multi-provider BYOK support via `AI_PROVIDERS=google,groq` with per-provider keys (`AI_API_KEY_GOOGLE`, `AI_API_KEY_GROQ`) and `smartModel` / `visionModel` provider defaults.
+- `AIErrorReason` (`reason` property on `AIError`), `AIRequestError`, `aiErrorMessage(error, { locale, audience })` (12 locales, `member` and `owner` audiences), and `setAIErrorHandler` / `onError` client option with rate-limited default logging.
+- `X-VybeBot-SDK` header sent on all VybeBot gateway requests.
+- One-time warning when `PERSISTENT_DATA_DIR` is unset and conversation memory falls back to RAM.
+
+### Fixed
+- Multi-provider `AI_PROVIDERS` key resolution no longer shares an explicit `apiKey` across secondary providers, and Groq/Together vision defaults were updated to active models.
+- Standard Schema `.transform()` outputs in `defineTool()` and `ai.object()` are preserved without revalidation against input schemas, and `providerMetadata` is exposed on `AIChatResult`, `AIStreamResult`, and `AIRunStep`.
+- Streaming `redactSecrets()` and `scrubSystemPrompt()` guards now buffer across chunk and text-part boundaries, and `tokenBudget()` trims orphaned leading `tool` messages cleanly.
+- Discord `recent_messages` now requires both `ViewChannel` and `ReadMessageHistory` when `member` is passed (`serverHelper` omits `"messages"` when `member` is unavailable), and `moderator` supports chained tool approvals.
+- `sqliteStore({ path: ":memory:" })` opens an isolated in-memory database and preserves `Uint8Array` image parts; `createMemory` v2 releases the thread lock during background summarization, handles concurrent appends safely, and trims single orphaned `tool` messages; legacy `memory.save()` falls back to `result.text` when `messages` is empty; `createKnowledge` checks net replacement bytes and applies metadata filters before capping `topK`.
+- Knowledge search now matches CJK (Japanese, Chinese, Korean) queries via a synced FTS5 `trigram` index and short-token `LIKE` fallback in SQLite (plus CJK substring matching in `memoryStore()`).
+- Discord and Telegram approval buttons now restrict approval by default to the original requester or a server manager (`ManageGuild`/`Administrator` on Discord, chat admin/private chat on Telegram) unless an explicit `canApprove` handler is provided.
+- Fallback warnings are rate-limited to once per model pair per 60 seconds, and models returning `model_unavailable` are skipped for 60 seconds when fallback alternatives exist.
+- Pending approvals in `createAssistant()` now persist in `AIStore`, expire after 15 minutes (`pendingApprovalTtlMs`), clear on new thread messages, and reply with `"This request expired, ask again."` when stale.
+- Hoist `{ role: "system" }` entries from `messages` (including `ai.memory(..., { system })`) into `system` in `chat`, `stream`, and `run`.
+- `isAIUnavailable(error)` now returns `false` for `not_configured`, `bad_request`, `model_unavailable`, and `aborted` (previously misclassified `AIConfigError` and local prompt errors as outages).
+- Cache one SQLite `DatabaseSync` connection per resolved path with `process.once("exit")` cleanup; `memory.close()` is now a safe no-op.
+
 ## [1.0.0] - 2026-12-13
 
 ### Added

@@ -1,14 +1,20 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAI } from "./client.js";
 import {
   AIAuthError,
   AIConfigError,
   AIInsufficientCreditsError,
   AIRateLimitError,
+  AIRequestError,
   isAIUnavailable,
 } from "./errors.js";
+import { createMemory, _closeCachedMemoryDatabasesForTest } from "./memory.js";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SDK_VERSION } from "./version.js";
 
 interface RecordedRequest {
   readonly method: string;
@@ -496,5 +502,139 @@ describe("createAI client (fake server)", () => {
 
     await expect(client.embed("hello")).rejects.toThrowError(AIConfigError);
     await expect(client.embed("hello")).rejects.toThrow(/does not support embeddings/i);
+  });
+
+  it("hoists system messages from messages and memory({ system }) in chat, stream, and run", async () => {
+    const srv = await startFakeServer((_req, res) => {
+      sendJson(res, 200, chatCompletionResponse("Hoisted ok"));
+    });
+    activeServers.push(srv);
+
+    const dir = mkdtempSync(join(tmpdir(), "vybebot-ai-hoist-"));
+    try {
+      const client = createAI({
+        onError: false,
+        env: {
+          VYBEBOT_AI_BASE_URL: srv.baseURL,
+          VYBEBOT_AI_API_KEY: "vbai_hoist",
+        },
+      });
+      const memory = client.memory("conv-hoist", {
+        persistentDataDir: dir,
+        system: "From memory",
+      });
+
+      const chatRes = await client.chat({
+        messages: memory.with("Hello"),
+        system: "Explicit system",
+      });
+      expect(chatRes.text).toBe("Hoisted ok");
+
+      const body1 = srv.requests[0].body as {
+        messages: Array<{ role: string; content: string }>;
+      };
+      expect(body1.messages[0]).toEqual({
+        role: "system",
+        content: "From memory\n\nExplicit system",
+      });
+      expect(body1.messages.filter((m) => m.role === "system")).toHaveLength(1);
+      expect(body1.messages[1]).toEqual({ role: "user", content: "Hello" });
+
+      // Also verify run() and stream() hoist system messages and send X-VybeBot-SDK header.
+      await client.run({
+        messages: [
+          { role: "system", content: "Sys A" },
+          { role: "user", content: "Hi" },
+        ],
+        system: "Sys B",
+      });
+      const body2 = srv.requests[1].body as {
+        messages: Array<{ role: string; content: string }>;
+      };
+      expect(body2.messages[0]).toEqual({
+        role: "system",
+        content: "Sys A\n\nSys B",
+      });
+      expect(srv.requests[0].headers["x-vybebot-sdk"]).toBe(`@vybebot/ai/${SDK_VERSION}`);
+      expect(srv.requests[1].headers["x-vybebot-sdk"]).toBe(`@vybebot/ai/${SDK_VERSION}`);
+    } finally {
+      _closeCachedMemoryDatabasesForTest();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("hoists system messages in stream() and invokes custom onError handler", async () => {
+    const srv = await startFakeServer((req, res) => {
+      const body = req.body as { model?: string };
+      if (body.model === "trigger-400") {
+        sendJson(res, 400, {
+          error: { message: "Bad field", code: "unsupported_feature" },
+        });
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(
+        `data: ${JSON.stringify({
+          id: "c1",
+          object: "chat.completion.chunk",
+          created: 1700000000,
+          model: "vybebot/fast",
+          choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+        })}\n\n`,
+      );
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+    activeServers.push(srv);
+
+    const onError = vi.fn();
+    const client = createAI({
+      maxRetries: 0,
+      onError,
+      env: {
+        VYBEBOT_AI_BASE_URL: srv.baseURL,
+        VYBEBOT_AI_API_KEY: "vbai_stream_hoist",
+      },
+    });
+
+    const stream = client.stream({
+      messages: [
+        { role: "system", content: "S1" },
+        { role: "user", content: "U1" },
+      ],
+      system: "S2",
+    });
+    expect(await stream.text).toBe("ok");
+    const streamBody = srv.requests[0].body as {
+      messages: Array<{ role: string; content: string }>;
+    };
+    expect(streamBody.messages[0]).toEqual({ role: "system", content: "S1\n\nS2" });
+
+    await expect(client.text("hi", { model: "trigger-400" })).rejects.toBeInstanceOf(
+      AIRequestError,
+    );
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0]?.[0].reason).toBe("bad_request");
+    expect(onError.mock.calls[0]?.[1]).toEqual({ model: "trigger-400" });
+  });
+
+  it("captures X-VybeBot-Credits-Remaining header into client.credits()", async () => {
+    const srv = await startFakeServer((_req, res) => {
+      sendJson(res, 200, chatCompletionResponse("Credits ok"), {
+        "X-VybeBot-Credits-Remaining": "42.75",
+      });
+    });
+    activeServers.push(srv);
+
+    const client = createAI({
+      onError: false,
+      env: {
+        VYBEBOT_AI_BASE_URL: srv.baseURL,
+        VYBEBOT_AI_API_KEY: "vbai_credits",
+      },
+    });
+    expect(client.credits()).toBeNull();
+    await client.text("hi");
+    expect(client.credits()).toBe(42.75);
   });
 });

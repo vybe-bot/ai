@@ -5,6 +5,7 @@ import {
   createProviderModelFactory,
   getAIConfig,
   resolveAIConfig,
+  resolveAIConfigs,
 } from "./providers.js";
 
 describe("resolveAIConfig", () => {
@@ -165,5 +166,51 @@ describe("resolveAIConfig", () => {
       model: "openai/gpt-4o-mini",
       provider: "openrouter",
     });
+  });
+
+  it("isolates explicit apiKey from secondary providers in AI_PROVIDERS", () => {
+    const configs = resolveAIConfigs(
+      { apiKey: "AIza-explicit" },
+      {
+        AI_PROVIDERS: "google,groq",
+        AI_API_KEY_GROQ: "gsk-secondary",
+      },
+    );
+    expect(configs).toHaveLength(2);
+    expect(configs[0]).toMatchObject({ provider: "google", apiKey: "AIza-explicit" });
+    expect(configs[1]).toMatchObject({ provider: "groq", apiKey: "gsk-secondary" });
+
+    const envPrimaryWins = resolveAIConfigs(
+      { apiKey: "AIza-explicit" },
+      {
+        AI_PROVIDERS: "google,groq",
+        AI_API_KEY_GOOGLE: "AIza-per-provider",
+        AI_API_KEY_GROQ: "gsk-secondary",
+      },
+    );
+    expect(envPrimaryWins[0].apiKey).toBe("AIza-per-provider");
+    expect(envPrimaryWins[1].apiKey).toBe("gsk-secondary");
+
+    expect(() =>
+      resolveAIConfigs(
+        { apiKey: "AIza-explicit" },
+        { AI_PROVIDERS: "google,groq" },
+      ),
+    ).toThrowError(AIConfigError);
+    expect(() =>
+      resolveAIConfigs(
+        { apiKey: "AIza-explicit" },
+        { AI_PROVIDERS: "google,groq" },
+      ),
+    ).toThrow(/AI_API_KEY_GROQ/);
+  });
+
+  it("uses current non-retired visionModel defaults for groq and together", () => {
+    expect(BUILT_IN_PROVIDERS.groq.visionModel).toBe(
+      "meta-llama/llama-4-scout-17b-16e-instruct",
+    );
+    expect(BUILT_IN_PROVIDERS.together.visionModel).toBe(
+      "Qwen/Qwen2.5-VL-72B-Instruct",
+    );
   });
 });
