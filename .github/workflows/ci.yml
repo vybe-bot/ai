@@ -13,6 +13,8 @@ jobs:
         with:
           node-version: 24
       - run: npm ci
+      - run: npm run build
       - run: npm run typecheck
+      - run: npx tsc -p examples/discord-recipes/tsconfig.json --noEmit
       - run: npm test
       - run: npm run test:pack

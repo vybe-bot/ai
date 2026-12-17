@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": ["node"],
+    "paths": {
+      "@vybebot/ai": ["../../dist/index.d.ts"],
+      "@vybebot/ai/models": ["../../dist/models.d.ts"],
+      "@vybebot/ai/core": ["../../dist/core.d.ts"],
+      "@vybebot/ai/assistant": ["../../dist/assistant.d.ts"],
+      "@vybebot/ai/discord": ["../../dist/discord/index.d.ts"],
+      "@vybebot/ai/telegram": ["../../dist/telegram/index.d.ts"],
+      "@vybebot/ai/recipes": ["../../dist/recipes/index.d.ts"]
+    }
+  },
+  "include": ["./index.ts"]
+}

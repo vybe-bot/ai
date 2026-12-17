@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.1.0] - Unreleased
 
 ### Added
+- L3 `@vybebot/ai/assistant`: `createAssistant(config)` orchestrating persona, model/fallback, memory v2, knowledge, tools, guards, limits, hooks, and outage-safe localized `respond()` / `resume()` flows.
+- L4 `@vybebot/ai/discord` (`discord.attach`, `discord.replyTo`) and `@vybebot/ai/telegram` (`telegram.attach`, `telegram.replyTo`) with structural typing, typing indicators, `allowedMentions: { parse: [] }` defaults, approval buttons / inline keyboards, and `/ask` command support.
+- L4 `@vybebot/ai/recipes`: `aiChannel`, `ticketSupport`, `serverHelper`, `moderator`, and `persona` ready-to-use bot recipes under 150 lines each.
 - L2 `guards` middlewares (`promptInjection`, `redactSecrets`, `scrubSystemPrompt`, `moderation`, `tokenBudget`) compatible with `wrapLanguageModel`, `createAI({ use })`, and per-call `use`.
 - L2 `budget({ store?, perUserDaily?, perGuildDaily?, perUserTokensDaily? })` backed by `ai_usage` in `AIStore`, plus `ai.credits()` tracking `X-VybeBot-Credits-Remaining` from gateway responses.
 - L2 platform helpers: `discordTools` & `discordSnapshot` (read-only, structurally typed), `telegramTools` & `createTelegramMessageCache`, `streamToMessage` (throttled edits & target-aware splitting), and `typing` indicator helper.
