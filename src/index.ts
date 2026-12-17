@@ -15,10 +15,15 @@ export {
 } from "./errors.js";
 export { createMemory } from "./memory.js";
 export { BUILT_IN_PROVIDERS, getAIConfig } from "./providers.js";
+export { defineTool } from "./schema.js";
 export { splitMessage } from "./split.js";
 export type {
   AIChatOptions,
   AIChatResult,
+  AIClassifyMultiResult,
+  AIClassifyOptions,
+  AIClassifyResult,
+  AIClassifySingleResult,
   AIClient,
   AIContentPart,
   AICooldown,
@@ -30,20 +35,27 @@ export type {
   AIErrorMessageOptions,
   AIErrorReason,
   AIExecutableToolDefinition,
+  AIInputMessage,
   AIJsonOption,
   AIMemory,
   AIMemoryOptions,
   AIMessage,
+  AIModelInput,
+  AIObjectOptions,
+  AIObjectResult,
   AIProviderDefinition,
   AIProviderKind,
   AIProviderName,
   AIRunOptions,
   AIRunResult,
   AIRunStep,
+  AISchemaInput,
   AISplitTarget,
   AIStreamOptions,
   AIStreamResult,
   AITextOptions,
+  AIToolApprovalRequest,
+  AIToolApprovalResponse,
   AIToolCall,
   AIToolDefinition,
   AIUsage,

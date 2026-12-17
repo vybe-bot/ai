@@ -404,6 +404,7 @@ export function createProviderModelFactory(
         baseURL: config.baseURL,
         apiKey: config.apiKey ?? "ollama",
         headers: defaultHeaders,
+        supportsStructuredOutputs: config.isGateway || config.provider !== "ollama",
       });
       return {
         languageModel: (modelId) => provider.chatModel(modelId),

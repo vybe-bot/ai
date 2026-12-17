@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.1.0] - Unreleased
 
 ### Added
+- L1 primitives extended: `ai.object({ schema })` with one-shot validation repair retry, `ai.classify(text, labels)`, `defineTool({ schema, needsApproval, execute })` with Standard Schema (Zod 3.24+/4, Valibot, ArkType) or JSON Schema support, `needsApproval` / `approvals` round-trip in `ai.run()`, `messages` on `AIChatResult` and `AIRunResult`, `ModelMessage` input support, `use` middleware on `createAI` and per-call options, and tier/L0 `LanguageModel` input in `model`.
 - L0 `@vybebot/ai/models` (`vybe.model`, `vybe.embeddingModel`, `vybe.credentials`, `vybe.models` with 5-minute caching) and model fallback chains (`{ fallback }`).
 - `@vybebot/ai/core` re-exporting supported `ai` (`~7.1.5`) functions and types (`generateText`, `streamText`, `Output`, `ToolLoopAgent`, `wrapLanguageModel`, etc.).
 - Multi-provider BYOK support via `AI_PROVIDERS=google,groq` with per-provider keys (`AI_API_KEY_GOOGLE`, `AI_API_KEY_GROQ`) and `smartModel` / `visionModel` provider defaults.

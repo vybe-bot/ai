@@ -1,3 +1,7 @@
+import type { LanguageModel, LanguageModelMiddleware, ModelMessage } from "ai";
+import type { AIModelTier } from "./models.js";
+import type { StandardSchemaLike } from "./schema.js";
+
 export type AIProviderKind =
   | "openai-compatible"
   | "openai"
@@ -81,6 +85,12 @@ export interface AIErrorMessageOptions {
   readonly audience?: AIErrorMessageAudience;
 }
 
+export type AIModelInput = AIModelTier | LanguageModel | (string & {});
+
+export type AISchemaInput<T = unknown> =
+  | Record<string, unknown>
+  | StandardSchemaLike<T>;
+
 export interface CreateAIOptions {
   readonly provider?: AIProviderName;
   readonly baseURL?: string;
@@ -92,6 +102,7 @@ export interface CreateAIOptions {
   readonly env?: AIEnv;
   readonly persistentDataDir?: string;
   readonly onError?: AIErrorHandler | false;
+  readonly use?: readonly LanguageModelMiddleware[];
 }
 
 export type AIContentPart =
@@ -136,6 +147,8 @@ export type AIMessage =
       readonly content: string;
     };
 
+export type AIInputMessage = AIMessage | ModelMessage;
+
 export interface AIUsage {
   readonly inputTokens: number;
   readonly outputTokens: number;
@@ -148,7 +161,11 @@ export interface AIToolDefinition<
   TResult = unknown,
 > {
   readonly description?: string;
-  readonly parameters: Record<string, unknown>;
+  readonly parameters?: AISchemaInput<TArgs>;
+  readonly schema?: AISchemaInput<TArgs>;
+  readonly needsApproval?:
+    | boolean
+    | ((args: TArgs) => boolean | Promise<boolean>);
   readonly execute?: (args: TArgs) => TResult | Promise<TResult>;
 }
 
@@ -159,18 +176,30 @@ export interface AIExecutableToolDefinition<
   readonly execute: (args: TArgs) => TResult | Promise<TResult>;
 }
 
+export interface AIToolApprovalRequest {
+  readonly id: string;
+  readonly toolName: string;
+  readonly args: Record<string, unknown>;
+}
+
+export interface AIToolApprovalResponse {
+  readonly id: string;
+  readonly approved: boolean;
+  readonly reason?: string;
+}
+
 export type AIJsonOption =
   | boolean
   | {
-      readonly schema: Record<string, unknown>;
+      readonly schema: AISchemaInput;
       readonly name?: string;
       readonly description?: string;
     };
 
 export interface AIChatOptions {
-  readonly messages: readonly AIMessage[];
+  readonly messages: readonly AIInputMessage[];
   readonly system?: string;
-  readonly model?: string;
+  readonly model?: AIModelInput;
   readonly tools?: Record<string, AIToolDefinition>;
   readonly json?: AIJsonOption;
   readonly maxTokens?: number;
@@ -180,6 +209,7 @@ export interface AIChatOptions {
   readonly maxRetries?: number;
   readonly abortSignal?: AbortSignal;
   readonly headers?: Record<string, string>;
+  readonly use?: readonly LanguageModelMiddleware[];
 }
 
 export interface AIChatResult {
@@ -187,6 +217,7 @@ export interface AIChatResult {
   readonly toolCalls: readonly AIToolCall[];
   readonly usage: AIUsage;
   readonly finishReason: string;
+  readonly messages: ModelMessage[];
   readonly raw: unknown;
 }
 
@@ -201,6 +232,51 @@ export interface AIStreamResult extends AsyncIterable<string> {
 
 export type AITextOptions = Omit<AIChatOptions, "messages">;
 
+export interface AIObjectOptions<T = unknown> {
+  readonly schema: AISchemaInput<T>;
+  readonly messages?: readonly AIInputMessage[];
+  readonly prompt?: string;
+  readonly system?: string;
+  readonly model?: AIModelInput;
+  readonly name?: string;
+  readonly description?: string;
+  readonly maxTokens?: number;
+  readonly temperature?: number;
+  readonly maxRetries?: number;
+  readonly abortSignal?: AbortSignal;
+  readonly headers?: Record<string, string>;
+  readonly use?: readonly LanguageModelMiddleware[];
+}
+
+export interface AIObjectResult<T = unknown> {
+  readonly object: T;
+  readonly usage: AIUsage;
+}
+
+export interface AIClassifyOptions {
+  readonly multi?: boolean;
+  readonly system?: string;
+  readonly model?: AIModelInput;
+  readonly maxRetries?: number;
+  readonly abortSignal?: AbortSignal;
+  readonly headers?: Record<string, string>;
+  readonly use?: readonly LanguageModelMiddleware[];
+}
+
+export interface AIClassifySingleResult {
+  readonly label: string;
+  readonly confidence?: number;
+  readonly usage: AIUsage;
+}
+
+export interface AIClassifyMultiResult {
+  readonly labels: string[];
+  readonly confidence?: number;
+  readonly usage: AIUsage;
+}
+
+export type AIClassifyResult = AIClassifySingleResult | AIClassifyMultiResult;
+
 export interface AIEmbedOptions {
   readonly model?: string;
   readonly maxRetries?: number;
@@ -209,8 +285,9 @@ export interface AIEmbedOptions {
 }
 
 export interface AIRunOptions extends Omit<AIChatOptions, "tools"> {
-  readonly tools?: Record<string, AIExecutableToolDefinition>;
+  readonly tools?: Record<string, AIExecutableToolDefinition<any, any>>;
   readonly maxSteps?: number;
+  readonly approvals?: readonly AIToolApprovalResponse[];
 }
 
 export interface AIRunStep {
@@ -230,6 +307,8 @@ export interface AIRunResult {
   readonly steps: readonly AIRunStep[];
   readonly usage: AIUsage;
   readonly finishReason: string;
+  readonly messages: ModelMessage[];
+  readonly pendingApprovals: readonly AIToolApprovalRequest[];
 }
 
 export interface AIMemoryOptions {
@@ -265,6 +344,22 @@ export interface AIClient {
   chat(options: AIChatOptions): Promise<AIChatResult>;
   stream(options: AIStreamOptions): AIStreamResult;
   text(prompt: string, options?: AITextOptions): Promise<string>;
+  object<T = unknown>(options: AIObjectOptions<T>): Promise<AIObjectResult<T>>;
+  classify(
+    text: string,
+    labels: readonly string[] | Readonly<Record<string, string>>,
+    options: AIClassifyOptions & { readonly multi: true },
+  ): Promise<AIClassifyMultiResult>;
+  classify(
+    text: string,
+    labels: readonly string[] | Readonly<Record<string, string>>,
+    options?: AIClassifyOptions & { readonly multi?: false },
+  ): Promise<AIClassifySingleResult>;
+  classify(
+    text: string,
+    labels: readonly string[] | Readonly<Record<string, string>>,
+    options?: AIClassifyOptions,
+  ): Promise<AIClassifyResult>;
   embed(input: string, options?: AIEmbedOptions): Promise<number[]>;
   embed(input: readonly string[], options?: AIEmbedOptions): Promise<number[][]>;
   run(options: AIRunOptions): Promise<AIRunResult>;
