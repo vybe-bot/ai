@@ -370,5 +370,6 @@ export interface AIClient {
   memory(conversationId: string, options?: AIMemoryOptions): AIMemory;
   split(text: string, target: AISplitTarget): string[];
   readonly cooldown: AICooldown;
+  credits(): number | null;
   getConfig(): PublicAIConfig;
 }

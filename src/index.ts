@@ -1,3 +1,14 @@
+export {
+  budget,
+  createBudget,
+  type Budget,
+  type BudgetCheckInput,
+  type BudgetCheckResult,
+  type BudgetRecordInput,
+  type BudgetRemaining,
+  type BudgetUsageInput,
+  type CreateBudgetOptions,
+} from "./budget.js";
 export { ai, createAI } from "./client.js";
 export { createCooldown } from "./cooldown.js";
 export {
@@ -13,6 +24,23 @@ export {
   isAIUnavailable,
   setAIErrorHandler,
 } from "./errors.js";
+export {
+  guards,
+  moderation,
+  promptInjection,
+  redactSecrets,
+  scrubSystemPrompt,
+  tokenBudget,
+  type ModerationAction,
+  type ModerationClassifyFn,
+  type ModerationOptions,
+  type PromptInjectionAction,
+  type PromptInjectionClassifyFn,
+  type PromptInjectionOptions,
+  type ScrubSystemPromptAction,
+  type ScrubSystemPromptOptions,
+  type TokenBudgetOptions,
+} from "./guards/index.js";
 export {
   chunkText,
   createKnowledge,
@@ -39,6 +67,41 @@ export {
   type AIMemoryV2,
   type AIMemoryV2Options,
 } from "./memory-v2.js";
+export {
+  discordSnapshot,
+  discordTools,
+  type DiscordChannelLike,
+  type DiscordCollectionLike,
+  type DiscordGuildLike,
+  type DiscordMemberLike,
+  type DiscordMessageLike,
+  type DiscordPermissionsLike,
+  type DiscordRoleLike,
+  type DiscordSnapshotOptions,
+  type DiscordToolCategory,
+  type DiscordToolsOptions,
+  type DiscordUserLike,
+} from "./platform/discord-tools.js";
+export {
+  streamToMessage,
+  typing,
+  type StreamToMessageOptions,
+  type TypingTargetLike,
+} from "./platform/io.js";
+export {
+  createTelegramMessageCache,
+  recordTelegramMessage,
+  telegramTools,
+  type TelegramChatLike,
+  type TelegramChatMemberLike,
+  type TelegramContextLike,
+  type TelegramMessageCache,
+  type TelegramMessageLike,
+  type TelegramRawMessageLike,
+  type TelegramToolCategory,
+  type TelegramToolsOptions,
+  type TelegramUserLike,
+} from "./platform/telegram-tools.js";
 export { BUILT_IN_PROVIDERS, getAIConfig } from "./providers.js";
 export { defineTool } from "./schema.js";
 export { splitMessage } from "./split.js";

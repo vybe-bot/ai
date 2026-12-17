@@ -380,7 +380,13 @@ function createAIClientInternal(
   }
 
   const cooldown = createCooldown();
-  const modelsClient = createVybeModels(options);
+  let lastCreditsRemaining: number | null = null;
+  const modelsClient = createVybeModels({
+    ...options,
+    onCreditsRemaining: (value) => {
+      lastCreditsRemaining = value;
+    },
+  });
 
   function resolveCallModel(
     modelInput: AIModelInput | undefined,
@@ -937,6 +943,7 @@ function createAIClientInternal(
     memory,
     split: splitMessage,
     cooldown,
+    credits: () => lastCreditsRemaining,
     getConfig,
   };
 }

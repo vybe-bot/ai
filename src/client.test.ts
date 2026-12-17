@@ -617,4 +617,24 @@ describe("createAI client (fake server)", () => {
     expect(onError.mock.calls[0]?.[0].reason).toBe("bad_request");
     expect(onError.mock.calls[0]?.[1]).toEqual({ model: "trigger-400" });
   });
+
+  it("captures X-VybeBot-Credits-Remaining header into client.credits()", async () => {
+    const srv = await startFakeServer((_req, res) => {
+      sendJson(res, 200, chatCompletionResponse("Credits ok"), {
+        "X-VybeBot-Credits-Remaining": "42.75",
+      });
+    });
+    activeServers.push(srv);
+
+    const client = createAI({
+      onError: false,
+      env: {
+        VYBEBOT_AI_BASE_URL: srv.baseURL,
+        VYBEBOT_AI_API_KEY: "vbai_credits",
+      },
+    });
+    expect(client.credits()).toBeNull();
+    await client.text("hi");
+    expect(client.credits()).toBe(42.75);
+  });
 });

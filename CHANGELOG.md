@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.1.0] - Unreleased
 
 ### Added
+- L2 `guards` middlewares (`promptInjection`, `redactSecrets`, `scrubSystemPrompt`, `moderation`, `tokenBudget`) compatible with `wrapLanguageModel`, `createAI({ use })`, and per-call `use`.
+- L2 `budget({ store?, perUserDaily?, perGuildDaily?, perUserTokensDaily? })` backed by `ai_usage` in `AIStore`, plus `ai.credits()` tracking `X-VybeBot-Credits-Remaining` from gateway responses.
+- L2 platform helpers: `discordTools` & `discordSnapshot` (read-only, structurally typed), `telegramTools` & `createTelegramMessageCache`, `streamToMessage` (throttled edits & target-aware splitting), and `typing` indicator helper.
 - L2 `createKnowledge({ store, namespace, embeddings, chunk, maxBytes })` with heading/paragraph/size chunking, SQLite FTS5 BM25 + Float32 cosine hybrid Reciprocal Rank Fusion search, automatic keyword-only fallback on missing embedding models, 50 MB default namespace cap, and `asTool()`.
 - L2 `AIStore` interface with `sqliteStore({ path?, db? })` (WAL mode, versioned `ai_meta` migrations) and `memoryStore()`.
 - L2 `createMemory({ store, thread, user, window, maxTokens, compact, profile })` (v2) with shared-channel speaker names, full `ModelMessage` & tool call persistence, background compaction, per-user profiles (`profileTool()`, `profileText()`), and per-thread `lock(fn)`.
