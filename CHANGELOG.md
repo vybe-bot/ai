@@ -5,9 +5,10 @@ All notable changes to `@vybebot/ai` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.1.0] - Unreleased
+## [1.1.0] - 2026-12-17
 
 ### Added
+- Built-in agent `skill/` documentation (`SKILL.md` + `references/`, generated `api-reference.md`, and CI typecheck verification via `scripts/check-skill.mjs`).
 - L3 `@vybebot/ai/assistant`: `createAssistant(config)` orchestrating persona, model/fallback, memory v2, knowledge, tools, guards, limits, hooks, and outage-safe localized `respond()` / `resume()` flows.
 - L4 `@vybebot/ai/discord` (`discord.attach`, `discord.replyTo`) and `@vybebot/ai/telegram` (`telegram.attach`, `telegram.replyTo`) with structural typing, typing indicators, `allowedMentions: { parse: [] }` defaults, approval buttons / inline keyboards, and `/ask` command support.
 - L4 `@vybebot/ai/recipes`: `aiChannel`, `ticketSupport`, `serverHelper`, `moderator`, and `persona` ready-to-use bot recipes under 150 lines each.
