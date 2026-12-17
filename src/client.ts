@@ -21,7 +21,8 @@ import {
   type AIError,
 } from "./errors.js";
 import { createMemory } from "./memory.js";
-import { createProviderModelFactory, resolveAIConfig } from "./providers.js";
+import { createVybeModels } from "./models.js";
+import { resolveAIConfig } from "./providers.js";
 import { splitMessage } from "./split.js";
 import { SDK_VERSION } from "./version.js";
 import type {
@@ -268,19 +269,19 @@ function createAIClientInternal(
   }
 
   const cooldown = createCooldown();
+  const modelsClient = createVybeModels(options);
 
   async function chat(callOptions: AIChatOptions): Promise<AIChatResult> {
     let modelId: string | undefined = callOptions.model;
     try {
       const config = getResolvedConfig();
-      const factory = createProviderModelFactory(config, options.headers);
       modelId = callOptions.model ?? config.model;
       const headers = buildCallHeaders(config, options.headers, callOptions.headers);
       const output = buildOutputOption(callOptions.json);
       const hoisted = hoistSystemMessages(callOptions.messages, callOptions.system);
 
       const result = await generateText({
-        model: factory.languageModel(modelId),
+        model: modelsClient.model(callOptions.model),
         messages: convertMessages(hoisted.messages),
         system: hoisted.system,
         tools: convertTools(callOptions.tools, false),
@@ -310,7 +311,6 @@ function createAIClientInternal(
 
   function stream(callOptions: AIStreamOptions): AIStreamResult {
     const config = getResolvedConfig();
-    const factory = createProviderModelFactory(config, options.headers);
     const modelId = callOptions.model ?? config.model;
     const headers = buildCallHeaders(config, options.headers, callOptions.headers);
     const output = buildOutputOption(callOptions.json);
@@ -328,7 +328,7 @@ function createAIClientInternal(
     };
 
     const result = streamText({
-      model: factory.languageModel(modelId),
+      model: modelsClient.model(callOptions.model),
       messages: convertMessages(hoisted.messages),
       system: hoisted.system,
       tools: convertTools(callOptions.tools, false),
@@ -402,21 +402,8 @@ function createAIClientInternal(
     let modelId: string | undefined = callOptions.model;
     try {
       const config = getResolvedConfig();
-      if (!config.supportsEmbeddings) {
-        throw new AIConfigError(
-          `Provider "${config.provider}" does not support embeddings.`,
-        );
-      }
-
       modelId = callOptions.model ?? config.embeddingModel;
-      if (!modelId) {
-        throw new AIConfigError(
-          `No embedding model configured for provider "${config.provider}". Pass model in embed() options.`,
-        );
-      }
-
-      const factory = createProviderModelFactory(config, options.headers);
-      const embeddingModel = factory.embeddingModel(modelId);
+      const embeddingModel = modelsClient.embeddingModel(callOptions.model);
       const headers = buildCallHeaders(config, options.headers, callOptions.headers);
       const maxRetries =
         callOptions.maxRetries ?? options.maxRetries ?? DEFAULT_MAX_RETRIES;
@@ -455,7 +442,6 @@ function createAIClientInternal(
     let modelId: string | undefined = callOptions.model;
     try {
       const config = getResolvedConfig();
-      const factory = createProviderModelFactory(config, options.headers);
       modelId = callOptions.model ?? config.model;
       const baseStepHeaders: Record<string, string> = {
         ...options.headers,
@@ -470,7 +456,7 @@ function createAIClientInternal(
       const hoisted = hoistSystemMessages(callOptions.messages, callOptions.system);
 
       const result = await generateText({
-        model: factory.languageModel(modelId),
+        model: modelsClient.model(callOptions.model),
         messages: convertMessages(hoisted.messages),
         system: hoisted.system,
         tools: convertTools(callOptions.tools, true),
@@ -478,10 +464,12 @@ function createAIClientInternal(
         ...(config.isGateway && !explicitIdempotencyKey
           ? {
               prepareStep: () => ({
-                model: createProviderModelFactory(config, {
-                  ...baseStepHeaders,
-                  "Idempotency-Key": randomUUID(),
-                }).languageModel(modelId!),
+                model: modelsClient.model(callOptions.model, {
+                  headers: {
+                    ...baseStepHeaders,
+                    "Idempotency-Key": randomUUID(),
+                  },
+                }),
               }),
             }
           : {}),

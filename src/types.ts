@@ -25,6 +25,8 @@ export interface AIProviderDefinition {
   readonly kind: AIProviderKind;
   readonly baseURL?: string;
   readonly defaultModel: string;
+  readonly smartModel?: string;
+  readonly visionModel?: string;
   readonly defaultEmbeddingModel?: string;
   readonly supportsEmbeddings: boolean;
   readonly apiKeyRequired: boolean;

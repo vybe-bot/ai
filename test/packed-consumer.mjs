@@ -56,6 +56,16 @@ try {
         AIConfigError,
         AIRequestError,
       } from "@vybebot/ai";
+      import { vybe, createVybeModels } from "@vybebot/ai/models";
+      import { generateText, streamText, Output, ToolLoopAgent, wrapLanguageModel } from "@vybebot/ai/core";
+
+      assert.equal(typeof vybe.model, "function");
+      assert.equal(typeof createVybeModels, "function");
+      assert.equal(typeof generateText, "function");
+      assert.equal(typeof streamText, "function");
+      assert.equal(typeof Output, "object");
+      assert.equal(typeof ToolLoopAgent, "function");
+      assert.equal(typeof wrapLanguageModel, "function");
 
       assert.match(AI_UNAVAILABLE_MESSAGE, /AI is unavailable right now/i);
       assert.equal(isAIUnavailable(new AIConfigError("missing")), false);
@@ -117,9 +127,13 @@ try {
       `
       const assert = require("node:assert/strict");
       const { ai, createAI, splitMessage, isAIUnavailable } = require("@vybebot/ai");
+      const { vybe } = require("@vybebot/ai/models");
+      const { generateText } = require("@vybebot/ai/core");
       assert.equal(typeof ai.chat, "function");
       assert.equal(typeof createAI, "function");
       assert.equal(typeof isAIUnavailable, "function");
+      assert.equal(typeof vybe.model, "function");
+      assert.equal(typeof generateText, "function");
       assert.deepEqual(splitMessage("hello", "telegram"), ["hello"]);
       `,
     ],
