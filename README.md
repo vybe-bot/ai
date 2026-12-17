@@ -40,7 +40,7 @@ const client = new Client({
 
 const assistant = createAssistant({
   persona: "You are a helpful Discord assistant.",
-  model: { tier: "smart", fallback: ["fast"] },
+  model: { tier: "fast" },
   store: sqliteStore(),
   memory: { scope: "channel", window: 30, compact: true, profile: true },
   guards: ["promptInjection", "scrubSystemPrompt"],

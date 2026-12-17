@@ -9,9 +9,15 @@ export interface DiscordUserLike {
   readonly bot?: boolean;
 }
 
+export interface DiscordPermissionsLike {
+  readonly bitfield?: bigint;
+  has?(perm: "ManageGuild" | "Administrator" | bigint): boolean;
+}
+
 export interface DiscordMemberLike {
   readonly displayName?: string | null;
   readonly user?: DiscordUserLike | null;
+  readonly permissions?: string | bigint | DiscordPermissionsLike | null;
 }
 
 export interface DiscordGuildLike {
@@ -97,6 +103,7 @@ export interface DiscordAdapterInteractionLike {
   readonly locale?: string | null;
   readonly user?: DiscordUserLike | null;
   readonly member?: DiscordMemberLike | null;
+  readonly memberPermissions?: DiscordPermissionsLike | null;
   readonly guild?: DiscordGuildLike | null;
   readonly channel?: DiscordChannelLike | null;
   readonly customId?: string;
@@ -108,7 +115,9 @@ export interface DiscordAdapterInteractionLike {
   isChatInputCommand?(): boolean;
   deferReply?(options?: { ephemeral?: boolean }): Promise<unknown>;
   deferUpdate?(): Promise<unknown>;
-  reply?(options: DiscordSendOptions & { ephemeral?: boolean }): Promise<unknown>;
+  reply?(
+    options: DiscordSendOptions & { ephemeral?: boolean; flags?: 64 },
+  ): Promise<unknown>;
   update?(options: DiscordSendOptions): Promise<unknown>;
   editReply?(options: DiscordSendOptions): Promise<unknown>;
   followUp?(options: DiscordSendOptions): Promise<unknown>;
@@ -170,7 +179,83 @@ export interface DiscordAttachOptions {
 const DEFAULT_ALLOWED_MENTIONS: DiscordAllowedMentionsLike = { parse: [] };
 const APPROVAL_APPROVE_PREFIX = "vybeai:approve:";
 const APPROVAL_DENY_PREFIX = "vybeai:deny:";
+const APPROVAL_META_TTL_MS = 15 * 60 * 1000;
+const MANAGE_GUILD_PERMISSION = 1n << 5n;
+const ADMINISTRATOR_PERMISSION = 1n << 3n;
+const MANAGER_PERMISSIONS_MASK =
+  MANAGE_GUILD_PERMISSION | ADMINISTRATOR_PERMISSION;
+const DEFAULT_DENY_MESSAGE =
+  "Only the requester or a server manager can approve this action.";
 const IMAGE_EXTENSION_RE = /\.(png|jpe?g|gif|webp|bmp|avif|tiff?)([?#].*)?$/i;
+
+interface DiscordApprovalMeta {
+  readonly requesterId?: string;
+  readonly expiresAt: number;
+}
+
+const approvalMeta = new Map<string, DiscordApprovalMeta>();
+
+function pruneExpiredApprovals(now = Date.now()): void {
+  for (const [id, entry] of approvalMeta) {
+    if (now > entry.expiresAt) {
+      approvalMeta.delete(id);
+    }
+  }
+}
+
+function recordApprovalMeta(
+  approvals: readonly AIToolApprovalRequest[],
+  requesterId: string | undefined,
+): void {
+  if (approvals.length === 0) return;
+  const now = Date.now();
+  pruneExpiredApprovals(now);
+  const expiresAt = now + APPROVAL_META_TTL_MS;
+  for (const approval of approvals) {
+    approvalMeta.set(approval.id, { requesterId, expiresAt });
+  }
+}
+
+function getApprovalMeta(approvalId: string): DiscordApprovalMeta | undefined {
+  const now = Date.now();
+  pruneExpiredApprovals(now);
+  return approvalMeta.get(approvalId);
+}
+
+function hasManagerPermission(
+  perms:
+    | DiscordMemberLike["permissions"]
+    | DiscordPermissionsLike
+    | null
+    | undefined,
+): boolean {
+  if (!perms) return false;
+  if (typeof perms === "object") {
+    if (typeof perms.has === "function") {
+      if (perms.has("ManageGuild") || perms.has("Administrator")) {
+        return true;
+      }
+    }
+    if (typeof perms.bitfield === "bigint") {
+      return (perms.bitfield & MANAGER_PERMISSIONS_MASK) !== 0n;
+    }
+    return false;
+  }
+  if (typeof perms === "bigint") {
+    return (perms & MANAGER_PERMISSIONS_MASK) !== 0n;
+  }
+  if (typeof perms === "string") {
+    const trimmed = perms.trim();
+    if (!trimmed) return false;
+    try {
+      const bits = BigInt(trimmed);
+      return (bits & MANAGER_PERMISSIONS_MASK) !== 0n;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
 
 function isImageAttachment(attachment: DiscordAttachmentLike): boolean {
   if (
@@ -367,6 +452,9 @@ export async function replyToDiscord(
   if (chunks.length === 0) return reply;
 
   const components = buildApprovalComponents(reply.pendingApprovals);
+  if (components.length > 0) {
+    recordApprovalMeta(reply.pendingApprovals, message.author?.id);
+  }
 
   for (let i = 0; i < chunks.length; i++) {
     const isLast = i === chunks.length - 1;
@@ -436,6 +524,9 @@ export function attachDiscord(
     interaction: DiscordAdapterInteractionLike,
     parsed: { readonly approved: boolean; readonly approvalId: string },
   ): Promise<void> => {
+    const userId = interaction.user?.id ?? interaction.member?.user?.id;
+    const meta = getApprovalMeta(parsed.approvalId);
+
     if (options?.canApprove) {
       const permitted = await options.canApprove(interaction, parsed.approvalId);
       if (!permitted) {
@@ -443,6 +534,21 @@ export function attachDiscord(
           content: "You are not allowed to approve this action.",
           ephemeral: true,
           allowedMentions,
+        });
+        return;
+      }
+    } else {
+      const isRequester = Boolean(
+        userId && meta?.requesterId && userId === meta.requesterId,
+      );
+      const isManager =
+        hasManagerPermission(interaction.member?.permissions) ||
+        hasManagerPermission(interaction.memberPermissions);
+      if (!isRequester && !isManager) {
+        await interaction.reply?.({
+          content: DEFAULT_DENY_MESSAGE,
+          allowedMentions: { parse: [] },
+          flags: 64,
         });
         return;
       }
@@ -454,7 +560,7 @@ export function attachDiscord(
       thread,
       approvals: [{ id: parsed.approvalId, approved: parsed.approved }],
       user: {
-        id: interaction.user?.id ?? interaction.member?.user?.id ?? "unknown",
+        id: userId ?? "unknown",
         name: resolveUserName(
           interaction.user ?? interaction.member?.user,
           interaction.member,
@@ -473,12 +579,17 @@ export function attachDiscord(
       },
     });
 
+    approvalMeta.delete(parsed.approvalId);
+
     const chunks = resolveReplyChunks(reply);
     const safeChunks =
       chunks.length > 0
         ? chunks
         : [parsed.approved ? "Approved." : "Denied."];
     const nextComponents = buildApprovalComponents(reply.pendingApprovals);
+    if (nextComponents.length > 0) {
+      recordApprovalMeta(reply.pendingApprovals, meta?.requesterId ?? userId);
+    }
 
     const firstPayload: DiscordSendOptions = {
       content: safeChunks[0],
@@ -546,6 +657,12 @@ export function attachDiscord(
     const chunks = resolveReplyChunks(reply);
     const safeChunks = chunks.length > 0 ? chunks : ["Done."];
     const components = buildApprovalComponents(reply.pendingApprovals);
+    if (components.length > 0) {
+      recordApprovalMeta(
+        reply.pendingApprovals,
+        interaction.user?.id ?? interaction.member?.user?.id,
+      );
+    }
 
     await interaction.editReply?.({
       content: safeChunks[0],

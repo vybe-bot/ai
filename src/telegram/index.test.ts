@@ -385,4 +385,121 @@ describe("telegram adapter", () => {
     );
     expect(denyReply).toHaveBeenCalledWith("Broadcast sent!");
   });
+
+  it("enforces safe default canApprove (denies third party, allows requester, private chat, and chat admin)", async () => {
+    const bot = new FakeTelegramBot({ id: 999, username: "vybe_bot" });
+    const respond = vi.fn(async () =>
+      makeReply("Confirm action?", {
+        pendingApprovals: [
+          { id: "tg-safe-1", toolName: "mute_user", args: {} },
+          { id: "tg-safe-2", toolName: "ban_user", args: {} },
+          { id: "tg-safe-3", toolName: "kick_user", args: {} },
+        ],
+      }),
+    );
+    const resume = vi.fn(async () => makeReply("Action done."));
+    const assistant = makeFakeAssistant({ respond, resume });
+
+    telegram.attach(bot, assistant, { reply: "always" });
+
+    // Requester 100 triggers approval buttons in group -500
+    await bot.dispatch("message:text", {
+      chat: { id: -500, type: "group" },
+      from: { id: 100, first_name: "Requester" },
+      message: { text: "do action" },
+      reply: vi.fn(async () => ({})),
+    });
+
+    // 1. Unprivileged third party in group is denied (and tests fallback to no-arg if options call throws)
+    const strangerAnswer = vi.fn(async (arg?: unknown) => {
+      if (arg !== undefined) throw new Error("old mock");
+      return true;
+    });
+    await bot.dispatch("callback_query:data", {
+      chat: { id: -500, type: "group" },
+      from: { id: 200, first_name: "Stranger" },
+      callbackQuery: { data: "vybeai:approve:tg-safe-1" },
+      getChatMember: vi.fn(async () => ({ status: "member" })),
+      answerCallbackQuery: strangerAnswer,
+    });
+    expect(resume).not.toHaveBeenCalled();
+    expect(strangerAnswer).toHaveBeenNthCalledWith(1, {
+      text: "Only the requester or a chat admin can approve this action.",
+      show_alert: true,
+    });
+    expect(strangerAnswer).toHaveBeenNthCalledWith(2);
+
+    // 2. Original requester 100 is allowed
+    const reqEdit = vi.fn(async () => ({}));
+    await bot.dispatch("callback_query:data", {
+      chat: { id: -500, type: "group" },
+      from: { id: 100, first_name: "Requester" },
+      callbackQuery: { data: "vybeai:approve:tg-safe-1" },
+      answerCallbackQuery: vi.fn(async () => true),
+      editMessageText: reqEdit,
+    });
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(reqEdit).toHaveBeenCalledWith("Action done.", undefined);
+
+    // 3. Chat administrator via ctx.getChatMember is allowed
+    await bot.dispatch("callback_query:data", {
+      chat: { id: -500, type: "group" },
+      from: { id: 300, first_name: "GroupAdmin" },
+      callbackQuery: { data: "vybeai:approve:tg-safe-2" },
+      getChatMember: vi.fn(async () => ({ status: "administrator" })),
+      answerCallbackQuery: vi.fn(async () => true),
+      editMessageText: vi.fn(async () => ({})),
+    });
+    expect(resume).toHaveBeenCalledTimes(2);
+
+    // 4. Chat creator via ctx.api.getChatMember is allowed
+    await bot.dispatch("callback_query:data", {
+      chat: { id: -500, type: "group" },
+      from: { id: 400, first_name: "Owner" },
+      callbackQuery: { data: "vybeai:approve:tg-safe-3" },
+      api: {
+        getChatMember: vi.fn(async () => ({ status: "creator" })),
+      },
+      answerCallbackQuery: vi.fn(async () => true),
+      editMessageText: vi.fn(async () => ({})),
+    });
+    expect(resume).toHaveBeenCalledTimes(3);
+
+    // 5. Private chat is allowed even without prior meta
+    await bot.dispatch("callback_query:data", {
+      chat: { id: 123, type: "private" },
+      from: { id: 123, first_name: "PrivateUser" },
+      callbackQuery: { data: "vybeai:approve:tg-private-unknown" },
+      answerCallbackQuery: vi.fn(async () => true),
+      editMessageText: vi.fn(async () => ({})),
+    });
+    expect(resume).toHaveBeenCalledTimes(4);
+  });
+
+  it("allows anyone with explicit canApprove: () => true and replies cleanly on expired/unknown approval", async () => {
+    const bot = new FakeTelegramBot({ id: 999, username: "vybe_bot" });
+    const resume = vi.fn(async () =>
+      makeReply("This request expired, ask again.", { error: "bad_request" }),
+    );
+    const assistant = makeFakeAssistant({ resume });
+
+    telegram.attach(bot, assistant, { canApprove: () => true });
+
+    const answerFn = vi.fn(async () => true);
+    const editFn = vi.fn(async () => ({}));
+    await bot.dispatch("callback_query:data", {
+      chat: { id: -600, type: "group" },
+      from: { id: 9999, first_name: "Anyone" },
+      callbackQuery: { data: "vybeai:approve:tg-expired-unknown" },
+      answerCallbackQuery: answerFn,
+      editMessageText: editFn,
+    });
+
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(answerFn).toHaveBeenCalledTimes(1);
+    expect(editFn).toHaveBeenCalledWith(
+      "This request expired, ask again.",
+      undefined,
+    );
+  });
 });

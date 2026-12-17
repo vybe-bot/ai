@@ -189,6 +189,123 @@ describe("escapeFts5Query & BM25 search", () => {
     const emptyHits = await kb.search("*** --- AND OR", { topK: 5 });
     expect(emptyHits).toEqual([]);
   });
+
+  it.each([
+    { name: "sqlite", makeStore: () => createTestSqliteStore().store },
+    { name: "memory", makeStore: () => createTestMemoryStore() },
+  ])("searches 1-2 char and 3+ char Japanese CJK queries ($name)", async ({ makeStore }) => {
+    const store = makeStore();
+    const kb = createKnowledge({
+      store,
+      namespace: "cjk-search",
+      embeddings: false,
+    });
+
+    await kb.add({
+      id: "ja-refund",
+      title: "返金ルール",
+      text: "チケットの返金ポリシーは7日以内です。手数料は500円です。",
+    });
+    await kb.add({
+      id: "ja-other",
+      title: "利用規約",
+      text: "サービス利用規約とプライバシー設定について説明します。",
+    });
+
+    // 2-char CJK query
+    const twoCharHits = await kb.search("返金", { topK: 5 });
+    expect(twoCharHits).toHaveLength(1);
+    expect(twoCharHits[0].docId).toBe("ja-refund");
+    expect(twoCharHits[0].score).toBeGreaterThan(0);
+
+    // 1-char CJK query
+    const oneCharHits = await kb.search("円", { topK: 5 });
+    expect(oneCharHits).toHaveLength(1);
+    expect(oneCharHits[0].docId).toBe("ja-refund");
+    expect(oneCharHits[0].score).toBeGreaterThan(0);
+
+    // 4-char CJK query (Katakana)
+    const fourCharHits = await kb.search("ポリシー", { topK: 5 });
+    expect(fourCharHits).toHaveLength(1);
+    expect(fourCharHits[0].docId).toBe("ja-refund");
+    expect(fourCharHits[0].score).toBeGreaterThan(0);
+
+    // Combined Kanji + Katakana CJK query
+    const combinedHits = await kb.search("返金ポリシー", { topK: 5 });
+    expect(combinedHits).toHaveLength(1);
+    expect(combinedHits[0].docId).toBe("ja-refund");
+    expect(combinedHits[0].score).toBeGreaterThan(0);
+
+    // Upsert keeps trigram / FTS in sync
+    await kb.add({
+      id: "ja-refund",
+      title: "変更後",
+      text: "キャンセル規定のみ記載されています。",
+    });
+    expect(await kb.search("返金", { topK: 5 })).toEqual([]);
+    expect(await kb.search("ポリシー", { topK: 5 })).toEqual([]);
+    const updatedHits = await kb.search("キャンセル", { topK: 5 });
+    expect(updatedHits).toHaveLength(1);
+    expect(updatedHits[0].docId).toBe("ja-refund");
+
+    // Remove deletes from all indexes
+    expect(await kb.remove("ja-refund")).toBe(true);
+    expect(await kb.search("キャンセル", { topK: 5 })).toEqual([]);
+  });
+
+  it("backfills ai_chunks_fts_trigram from existing ai_chunks on open", async () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(`
+      CREATE TABLE ai_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE ai_documents (
+        namespace TEXT NOT NULL,
+        id TEXT NOT NULL,
+        title TEXT,
+        source TEXT,
+        metadata_json TEXT,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (namespace, id)
+      );
+      CREATE TABLE ai_chunks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        namespace TEXT NOT NULL,
+        doc_id TEXT NOT NULL,
+        ord INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        embedding BLOB NULL
+      );
+      CREATE VIRTUAL TABLE ai_chunks_fts USING fts5(text);
+    `);
+
+    db.prepare(
+      "INSERT INTO ai_documents (namespace, id, title, source, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    ).run("legacy", "doc-1", "Legacy", null, null, Date.now());
+    const info = db
+      .prepare(
+        "INSERT INTO ai_chunks (namespace, doc_id, ord, text, embedding) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run("legacy", "doc-1", 0, "チケットの返金ポリシーは7日以内です", null);
+    db.prepare("INSERT INTO ai_chunks_fts (rowid, text) VALUES (?, ?)").run(
+      info.lastInsertRowid,
+      "チケットの返金ポリシーは7日以内です",
+    );
+
+    const base = sqliteStore({ db });
+    const docs = createSqliteDocsStore(db);
+    const kb = createKnowledge({
+      store: { ...base, docs },
+      namespace: "legacy",
+      embeddings: false,
+    });
+
+    const trigramHits = await kb.search("ポリシー", { topK: 5 });
+    expect(trigramHits).toHaveLength(1);
+    expect(trigramHits[0].docId).toBe("doc-1");
+
+    const shortHits = await kb.search("返金", { topK: 5 });
+    expect(shortHits).toHaveLength(1);
+    expect(shortHits[0].docId).toBe("doc-1");
+  });
 });
 
 describe("hybrid RRF search, CRUD, and filtering", () => {

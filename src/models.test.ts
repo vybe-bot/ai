@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { generateText, streamText, ToolLoopAgent } from "./core.js";
-import { createFallbackLanguageModel } from "./fallback.js";
+import { _resetFallbackStateForTest, createFallbackLanguageModel } from "./fallback.js";
 import { _clearModelsCacheForTest, createVybeModels } from "./models.js";
 import { resolveAIConfigs } from "./providers.js";
 
@@ -51,6 +51,7 @@ async function startServer(
 afterEach(async () => {
   vi.restoreAllMocks();
   _clearModelsCacheForTest();
+  _resetFallbackStateForTest();
   while (activeServers.length > 0) {
     await activeServers.pop()!.close();
   }
@@ -282,5 +283,142 @@ describe("L0 models, fallback, and multi-provider BYOK", () => {
     const byokList = await vybeByok.models();
     expect(byokList.some((m) => m.id === "llama-3.3-70b-versatile")).toBe(true);
     expect(typeof ToolLoopAgent).toBe("function");
+  });
+
+  it("rate-limits fallback warnings to once per (from -> to) pair per 60s", async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const srv = await startServer((req, res) => {
+      const body = req.body as { model?: string };
+      if (body.model === "vybebot/smart") {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Upstream down", code: "upstream_error" } }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "chatcmpl-rl",
+          object: "chat.completion",
+          created: 1700000000,
+          model: body.model ?? "vybebot/fast",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "OK" },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+      );
+    });
+
+    const vybe = createVybeModels({
+      env: {
+        VYBEBOT_AI_BASE_URL: srv.baseURL,
+        VYBEBOT_AI_API_KEY: "vbai_warn_rl",
+      },
+    });
+    const model = vybe.model("smart", { fallback: ["fast"] });
+
+    await generateText({ model, prompt: "1", maxRetries: 0 });
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+
+    // Within 60s window: suppressed
+    now += 30_000;
+    await generateText({ model, prompt: "2", maxRetries: 0 });
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+
+    // After 60s window: emitted again
+    now += 30_001;
+    await generateText({ model, prompt: "3", maxRetries: 0 });
+    expect(warnSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("skips model_unavailable candidate for 60s and clears cooldown on _resetFallbackStateForTest", async () => {
+    let now = 2_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const srv = await startServer((req, res) => {
+      const body = req.body as { model?: string };
+      if (body.model === "vybebot/smart") {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: {
+              message: "'vybebot/smart' is not available right now.",
+              code: "model_unavailable",
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "chatcmpl-skip",
+          object: "chat.completion",
+          created: 1700000000,
+          model: body.model ?? "vybebot/fast",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "Fast ok" },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+      );
+    });
+
+    const vybe = createVybeModels({
+      env: {
+        VYBEBOT_AI_BASE_URL: srv.baseURL,
+        VYBEBOT_AI_API_KEY: "vbai_skip_test",
+      },
+    });
+    const model = vybe.model("smart", { fallback: ["fast"] });
+
+    // Call 1: hits vybebot/smart (404 model_unavailable), falls back to vybebot/fast
+    const res1 = await generateText({ model, prompt: "first", maxRetries: 0 });
+    expect(res1.text).toBe("Fast ok");
+    expect(srv.requests.map((r) => (r.body as { model?: string }).model)).toEqual([
+      "vybebot/smart",
+      "vybebot/fast",
+    ]);
+
+    // Call 2 within 60s: skips vybebot/smart entirely and goes straight to vybebot/fast
+    srv.requests.length = 0;
+    now += 15_000;
+    const res2 = await generateText({ model, prompt: "second", maxRetries: 0 });
+    expect(res2.text).toBe("Fast ok");
+    expect(srv.requests.map((r) => (r.body as { model?: string }).model)).toEqual([
+      "vybebot/fast",
+    ]);
+
+    // Reset clears cooldown immediately -> tries vybebot/smart again
+    _resetFallbackStateForTest();
+    srv.requests.length = 0;
+    const res3 = await generateText({ model, prompt: "third", maxRetries: 0 });
+    expect(res3.text).toBe("Fast ok");
+    expect(srv.requests.map((r) => (r.body as { model?: string }).model)).toEqual([
+      "vybebot/smart",
+      "vybebot/fast",
+    ]);
+
+    // After 60s cooldown expires naturally -> tries vybebot/smart again
+    srv.requests.length = 0;
+    now += 60_001;
+    const res4 = await generateText({ model, prompt: "fourth", maxRetries: 0 });
+    expect(res4.text).toBe("Fast ok");
+    expect(srv.requests.map((r) => (r.body as { model?: string }).model)).toEqual([
+      "vybebot/smart",
+      "vybebot/fast",
+    ]);
   });
 });

@@ -230,6 +230,7 @@ Returns a detach function that removes the registered listeners when supported.
 - `interface DiscordGuildLike`
 - `interface DiscordMemberLike`
 - `interface DiscordMentionsLike`
+- `interface DiscordPermissionsLike`
 - `interface DiscordReplyToOptions`
 - `interface DiscordSendOptions`
 - `interface DiscordUserLike`
@@ -250,6 +251,7 @@ chunked replies (plus inline approval keyboards when required).
 - `interface TelegramAdapterUserLike`
 - `interface TelegramAnswerCallbackOptions`
 - `interface TelegramAttachOptions`
+- `interface TelegramChatMemberLike`
 - `interface TelegramInlineKeyboardButton`
 - `interface TelegramInlineKeyboardMarkup`
 - `interface TelegramReplyOptions`

@@ -14,6 +14,18 @@ interface MemoryChunkRecord {
 }
 
 const FTS_OPERATORS = new Set(["AND", "OR", "NOT", "NEAR"]);
+const CJK_REGEX = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+function countSubstringOccurrences(haystack: string, needle: string): number {
+  if (!needle) return 0;
+  let count = 0;
+  let pos = 0;
+  while ((pos = haystack.indexOf(needle, pos)) !== -1) {
+    count++;
+    pos += needle.length;
+  }
+  return count;
+}
 
 function tokenize(text: string): string[] {
   return (text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? []).filter(
@@ -196,7 +208,12 @@ export function createMemoryDocsStore(): AIStoreDocs {
         for (const token of tokens) {
           tf.set(token, (tf.get(token) ?? 0) + 1);
         }
-        return { chunk, length: tokens.length, tf };
+        return {
+          chunk,
+          lowerText: chunk.text.toLowerCase(),
+          length: tokens.length,
+          tf,
+        };
       });
 
       const docCount = tokenizedChunks.length;
@@ -206,11 +223,16 @@ export function createMemoryDocsStore(): AIStoreDocs {
       const k1 = 1.2;
       const b = 0.75;
 
+      const isCjkTerm = new Map<string, boolean>();
       const df = new Map<string, number>();
       for (const term of terms) {
+        const cjk = CJK_REGEX.test(term);
+        isCjkTerm.set(term, cjk);
         let count = 0;
         for (const item of tokenizedChunks) {
-          if (item.tf.has(term)) count++;
+          if (item.tf.has(term) || (cjk && item.lowerText.includes(term))) {
+            count++;
+          }
         }
         df.set(term, count);
       }
@@ -219,7 +241,10 @@ export function createMemoryDocsStore(): AIStoreDocs {
       for (const item of tokenizedChunks) {
         let score = 0;
         for (const term of terms) {
-          const termFreq = item.tf.get(term) ?? 0;
+          const tokenFreq = item.tf.get(term) ?? 0;
+          const termFreq = isCjkTerm.get(term)
+            ? Math.max(tokenFreq, countSubstringOccurrences(item.lowerText, term))
+            : tokenFreq;
           if (termFreq === 0) continue;
           const docFreq = df.get(term) ?? 0;
           const idf = Math.log(
