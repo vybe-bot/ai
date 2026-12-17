@@ -49,6 +49,7 @@ try {
       import {
         ai,
         createAI,
+        defineTool,
         getAIConfig,
         isAIUnavailable,
         aiErrorMessage,
@@ -56,6 +57,8 @@ try {
         AIConfigError,
         AIRequestError,
       } from "@vybebot/ai";
+
+      assert.equal(typeof defineTool, "function");
       import { vybe, createVybeModels } from "@vybebot/ai/models";
       import { generateText, streamText, Output, ToolLoopAgent, wrapLanguageModel } from "@vybebot/ai/core";
 

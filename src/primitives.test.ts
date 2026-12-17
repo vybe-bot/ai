@@ -1,0 +1,366 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterEach, describe, expect, it } from "vitest";
+import { z } from "zod";
+import { createAI } from "./client.js";
+import type { LanguageModelMiddleware, ModelMessage } from "./core.js";
+import { AIRequestError } from "./errors.js";
+import { createVybeModels } from "./models.js";
+import { defineTool } from "./schema.js";
+
+const activeServers: Array<{ close(): Promise<void> }> = [];
+
+async function startFakeServer(
+  handler: (
+    req: { url: string; body: unknown },
+    res: ServerResponse,
+    callIndex: number,
+  ) => void,
+) {
+  const requests: Array<{ url: string; body: unknown }> = [];
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const rec = {
+        url: req.url ?? "/",
+        body: raw ? JSON.parse(raw) : undefined,
+      };
+      requests.push(rec);
+      handler(rec, res, requests.length);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const srv = {
+    baseURL: `http://127.0.0.1:${port}/v1`,
+    requests,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+  activeServers.push(srv);
+  return srv;
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown) {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(payload));
+}
+
+function completion(content: string, model = "vybebot/fast") {
+  return {
+    id: "chatcmpl-p3",
+    object: "chat.completion",
+    created: 1700000000,
+    model,
+    choices: [
+      {
+        index: 0,
+        message: { role: "assistant", content },
+        finish_reason: "stop",
+      },
+    ],
+    usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+  };
+}
+
+afterEach(async () => {
+  while (activeServers.length > 0) {
+    await activeServers.pop()!.close();
+  }
+});
+
+describe("PR3 L1 extended primitives", () => {
+  it("supports approval round-trip (pending -> approve -> resume, and reject)", async () => {
+    let call = 0;
+    const srv = await startFakeServer((_req, res) => {
+      call++;
+      if (call === 1 || call === 3) {
+        sendJson(res, 200, {
+          id: `chatcmpl-app-${call}`,
+          object: "chat.completion",
+          created: 1700000000,
+          model: "vybebot/fast",
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content: null,
+                tool_calls: [
+                  {
+                    id: `call_kick_${call}`,
+                    type: "function",
+                    function: {
+                      name: "kickUser",
+                      arguments: JSON.stringify({ userId: "u123", reason: "spam" }),
+                    },
+                  },
+                ],
+              },
+              finish_reason: "tool_calls",
+            },
+          ],
+          usage: { prompt_tokens: 10, completion_tokens: 8, total_tokens: 18 },
+        });
+        return;
+      }
+      if (call === 2) {
+        sendJson(res, 200, completion("User u123 has been kicked."));
+        return;
+      }
+      sendJson(res, 200, completion("Okay, I will not kick u123."));
+    });
+
+    const client = createAI({
+      onError: false,
+      env: {
+        VYBEBOT_AI_BASE_URL: srv.baseURL,
+        VYBEBOT_AI_API_KEY: "vbai_app_test",
+      },
+    });
+
+    const executed: Array<{ userId: string; reason: string }> = [];
+    const kickUser = defineTool({
+      description: "Kick a user from the server",
+      schema: z.object({ userId: z.string(), reason: z.string() }),
+      needsApproval: true,
+      execute: async (args) => {
+        executed.push(args);
+        return { kicked: args.userId };
+      },
+    });
+
+    // 1. Approve flow
+    const pending1 = await client.run({
+      messages: [{ role: "user", content: "Kick u123 for spam" }],
+      tools: { kickUser },
+    });
+
+    expect(executed).toHaveLength(0);
+    expect(pending1.pendingApprovals).toHaveLength(1);
+    expect(pending1.pendingApprovals[0]).toMatchObject({
+      toolName: "kickUser",
+      args: { userId: "u123", reason: "spam" },
+    });
+
+    const resumed1 = await client.run({
+      messages: pending1.messages,
+      tools: { kickUser },
+      approvals: [{ id: pending1.pendingApprovals[0].id, approved: true }],
+    });
+
+    expect(executed).toEqual([{ userId: "u123", reason: "spam" }]);
+    expect(resumed1.pendingApprovals).toHaveLength(0);
+    expect(resumed1.text).toBe("User u123 has been kicked.");
+    expect(resumed1.messages.length).toBeGreaterThanOrEqual(1);
+    expect(resumed1.messages.at(-1)?.role).toBe("assistant");
+
+    // 2. Reject flow
+    const pending2 = await client.run({
+      messages: [{ role: "user", content: "Kick u123 for spam" }],
+      tools: { kickUser },
+    });
+    expect(pending2.pendingApprovals).toHaveLength(1);
+
+    const resumed2 = await client.run({
+      messages: pending2.messages,
+      tools: { kickUser },
+      approvals: [
+        {
+          id: pending2.pendingApprovals[0].id,
+          approved: false,
+          reason: "Moderator declined",
+        },
+      ],
+    });
+    expect(executed).toHaveLength(1); // Not executed again.
+    expect(resumed2.pendingApprovals).toHaveLength(0);
+    expect(resumed2.text).toBe("Okay, I will not kick u123.");
+  });
+
+  it("validates Zod tool args via defineTool and passes validated types", async () => {
+    const srv = await startFakeServer((_req, res, n) => {
+      if (n === 1) {
+        sendJson(res, 200, {
+          id: "chatcmpl-z1",
+          object: "chat.completion",
+          created: 1700000000,
+          model: "vybebot/fast",
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content: null,
+                tool_calls: [
+                  {
+                    id: "c_add",
+                    type: "function",
+                    function: {
+                      name: "add",
+                      arguments: JSON.stringify({ a: 2, b: 3 }),
+                    },
+                  },
+                ],
+              },
+              finish_reason: "tool_calls",
+            },
+          ],
+          usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+        });
+        return;
+      }
+      sendJson(res, 200, completion("5"));
+    });
+
+    const client = createAI({
+      onError: false,
+      env: { VYBEBOT_AI_BASE_URL: srv.baseURL, VYBEBOT_AI_API_KEY: "vbai_zod" },
+    });
+
+    const add = defineTool({
+      description: "Add two numbers",
+      schema: z.object({ a: z.number(), b: z.number() }),
+      execute: ({ a, b }) => a + b,
+    });
+
+    const res = await client.run({
+      messages: [{ role: "user", content: "2+3?" }],
+      tools: { add },
+    });
+
+    expect(res.text).toBe("5");
+    expect(res.steps[0].toolResults[0].result).toBe(5);
+  });
+
+  it("retries ai.object() once on schema validation failure and throws AIRequestError on second failure", async () => {
+    let call = 0;
+    const srv = await startFakeServer((_req, res) => {
+      call++;
+      if (call === 1) {
+        // Invalid against schema (missing age number).
+        sendJson(res, 200, completion(JSON.stringify({ name: "Alice" })));
+        return;
+      }
+      if (call === 2) {
+        sendJson(res, 200, completion(JSON.stringify({ name: "Alice", age: 30 })));
+        return;
+      }
+      // Calls 3 & 4 both return invalid JSON.
+      sendJson(res, 200, completion("not json at all"));
+    });
+
+    const client = createAI({
+      onError: false,
+      env: { VYBEBOT_AI_BASE_URL: srv.baseURL, VYBEBOT_AI_API_KEY: "vbai_obj" },
+    });
+
+    const personSchema = z.object({
+      name: z.string(),
+      age: z.number().int(),
+    });
+
+    const ok = await client.object({
+      schema: personSchema,
+      prompt: "Alice is 30",
+    });
+    expect(ok.object).toEqual({ name: "Alice", age: 30 });
+    expect(srv.requests).toHaveLength(2);
+
+    await expect(
+      client.object({ schema: personSchema, prompt: "fail twice" }),
+    ).rejects.toSatisfy(
+      (e: unknown) => e instanceof AIRequestError && e.reason === "bad_request",
+    );
+    expect(srv.requests).toHaveLength(4);
+  });
+
+  it("supports ai.classify() for single and multi labels with descriptions", async () => {
+    let call = 0;
+    const srv = await startFakeServer((_req, res) => {
+      call++;
+      if (call === 1) {
+        sendJson(
+          res,
+          200,
+          completion(JSON.stringify({ label: "bug", confidence: 0.92 })),
+        );
+        return;
+      }
+      sendJson(
+        res,
+        200,
+        completion(JSON.stringify({ labels: ["spam", "toxicity"], confidence: 0.88 })),
+      );
+    });
+
+    const client = createAI({
+      onError: false,
+      env: { VYBEBOT_AI_BASE_URL: srv.baseURL, VYBEBOT_AI_API_KEY: "vbai_cls" },
+    });
+
+    const single = await client.classify("App crashes on startup", {
+      bug: "Software defect or crash",
+      question: "General usage question",
+    });
+    expect(single.label).toBe("bug");
+    expect(single.confidence).toBe(0.92);
+
+    const multi = await client.classify("Buy cheap coins or get lost", ["spam", "toxicity", "safe"], {
+      multi: true,
+    });
+    expect(multi.labels).toEqual(["spam", "toxicity"]);
+  });
+
+  it("applies client then call middlewares in order and accepts ModelMessage and L0 model", async () => {
+    const srv = await startFakeServer((req, res) => {
+      const body = req.body as { model: string; messages: unknown[] };
+      sendJson(res, 200, completion(`model=${body.model}`, body.model));
+    });
+
+    const order: string[] = [];
+    const clientMw: LanguageModelMiddleware = {
+      specificationVersion: "v3",
+      transformParams: async ({ params }) => {
+        order.push("client");
+        return params;
+      },
+    };
+    const callMw: LanguageModelMiddleware = {
+      specificationVersion: "v3",
+      transformParams: async ({ params }) => {
+        order.push("call");
+        return params;
+      },
+    };
+
+    const env = {
+      VYBEBOT_AI_BASE_URL: srv.baseURL,
+      VYBEBOT_AI_API_KEY: "vbai_mw",
+    };
+    const vybe = createVybeModels({ env });
+    const client = createAI({ env, use: [clientMw], onError: false });
+
+    const sdkMessages: ModelMessage[] = [
+      { role: "system", content: "Be brief." },
+      { role: "user", content: [{ type: "text", text: "Hi via ModelMessage" }] },
+    ];
+
+    const res = await client.chat({
+      model: vybe.model("smart"),
+      messages: sdkMessages,
+      use: [callMw],
+    });
+
+    expect(order).toEqual(["client", "call"]);
+    expect(res.text).toBe("model=vybebot/smart");
+    expect(res.messages).toHaveLength(1);
+    const reqBody = srv.requests[0].body as {
+      model: string;
+      messages: Array<{ role: string; content: unknown }>;
+    };
+    expect(reqBody.model).toBe("vybebot/smart");
+    expect(reqBody.messages[0]).toEqual({ role: "system", content: "Be brief." });
+  });
+});
