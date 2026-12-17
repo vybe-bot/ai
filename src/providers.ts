@@ -354,6 +354,7 @@ export interface ProviderModelFactory {
 export function createProviderModelFactory(
   config: ResolvedAIConfig,
   defaultHeaders?: Record<string, string>,
+  customFetch?: typeof globalThis.fetch,
 ): ProviderModelFactory {
   switch (config.kind) {
     case "anthropic": {
@@ -361,6 +362,7 @@ export function createProviderModelFactory(
         apiKey: config.apiKey,
         baseURL: config.baseURL,
         headers: defaultHeaders,
+        ...(customFetch ? { fetch: customFetch } : {}),
       });
       return {
         languageModel: (modelId) => provider.languageModel(modelId),
@@ -376,6 +378,7 @@ export function createProviderModelFactory(
         apiKey: config.apiKey,
         baseURL: config.baseURL,
         headers: defaultHeaders,
+        ...(customFetch ? { fetch: customFetch } : {}),
       });
       return {
         languageModel: (modelId) => provider.languageModel(modelId),
@@ -387,6 +390,7 @@ export function createProviderModelFactory(
         apiKey: config.apiKey,
         baseURL: config.baseURL,
         headers: defaultHeaders,
+        ...(customFetch ? { fetch: customFetch } : {}),
       });
       return {
         languageModel: (modelId) => provider.chat(modelId),
@@ -405,6 +409,7 @@ export function createProviderModelFactory(
         apiKey: config.apiKey ?? "ollama",
         headers: defaultHeaders,
         supportsStructuredOutputs: config.isGateway || config.provider !== "ollama",
+        ...(customFetch ? { fetch: customFetch } : {}),
       });
       return {
         languageModel: (modelId) => provider.chatModel(modelId),

@@ -170,7 +170,29 @@ function byokModelsForConfigs(configs: readonly ResolvedAIConfig[]): VybeModelIn
   return result;
 }
 
-export function createVybeModels(options: CreateAIOptions = {}): VybeModelsClient {
+export interface CreateVybeModelsOptions extends CreateAIOptions {
+  readonly onCreditsRemaining?: (credits: number) => void;
+}
+
+function makeCreditsFetch(
+  config: ResolvedAIConfig,
+  onCreditsRemaining?: (credits: number) => void,
+): typeof globalThis.fetch | undefined {
+  if (!config.isGateway || !onCreditsRemaining) return undefined;
+  return async (input, init) => {
+    const response = await globalThis.fetch(input, init);
+    const raw = response.headers.get("x-vybebot-credits-remaining");
+    if (raw !== null) {
+      const parsed = Number.parseFloat(raw);
+      if (Number.isFinite(parsed)) {
+        onCreditsRemaining(parsed);
+      }
+    }
+    return response;
+  };
+}
+
+export function createVybeModels(options: CreateVybeModelsOptions = {}): VybeModelsClient {
   return {
     model(tierOrId, callOpts = {}) {
       const configs = resolveAIConfigs(options);
@@ -190,7 +212,11 @@ export function createVybeModels(options: CreateAIOptions = {}): VybeModelsClien
             if (seen.has(key)) continue;
             seen.add(key);
             const headers = mergeDefaultHeaders(config, options.headers, callOpts.headers);
-            const factory = createProviderModelFactory(config, headers);
+            const factory = createProviderModelFactory(
+              config,
+              headers,
+              makeCreditsFetch(config, options.onCreditsRemaining),
+            );
             candidates.push({
               id: resolvedId,
               model: factory.languageModel(resolvedId),
@@ -202,7 +228,11 @@ export function createVybeModels(options: CreateAIOptions = {}): VybeModelsClien
           if (seen.has(key)) continue;
           seen.add(key);
           const headers = mergeDefaultHeaders(primary, options.headers, callOpts.headers);
-          const factory = createProviderModelFactory(primary, headers);
+          const factory = createProviderModelFactory(
+            primary,
+            headers,
+            makeCreditsFetch(primary, options.onCreditsRemaining),
+          );
           candidates.push({
             id: target,
             model: factory.languageModel(target),
@@ -227,7 +257,11 @@ export function createVybeModels(options: CreateAIOptions = {}): VybeModelsClien
         );
       }
       const headers = mergeDefaultHeaders(config, options.headers, callOpts.headers);
-      return createProviderModelFactory(config, headers).embeddingModel(modelId);
+      return createProviderModelFactory(
+        config,
+        headers,
+        makeCreditsFetch(config, options.onCreditsRemaining),
+      ).embeddingModel(modelId);
     },
 
     credentials(): PublicAIConfig {

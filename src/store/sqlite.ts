@@ -4,6 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { ModelMessage } from "ai";
 import type { AIStore, StoredMessage } from "./index.js";
 import { createSqliteDocsStore } from "./sqlite-docs.js";
+import { createSqliteUsageStore } from "./sqlite-usage.js";
 import { memoryStore } from "./memory-store.js";
 import {
   getCachedDatabase,
@@ -210,6 +211,7 @@ export function createSqliteStoreFromDb(db: DatabaseSync): InternalSqliteStore {
   }
 
   const docs = createSqliteDocsStore(db);
+  const usage = createSqliteUsageStore(db);
 
   return {
     database: db,
@@ -220,6 +222,7 @@ export function createSqliteStoreFromDb(db: DatabaseSync): InternalSqliteStore {
     getMetaSync,
     setMetaSync,
     docs,
+    usage,
     messages: {
       async load(thread, opts) {
         return loadSync(thread, opts?.limit);

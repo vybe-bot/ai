@@ -48,11 +48,15 @@ try {
       import { join } from "node:path";
       import {
         ai,
+        budget,
         createAI,
         createKnowledge,
         createMemory,
         defineTool,
+        discordSnapshot,
+        discordTools,
         getAIConfig,
+        guards,
         isAIUnavailable,
         aiErrorMessage,
         AI_UNAVAILABLE_MESSAGE,
@@ -60,7 +64,19 @@ try {
         AIRequestError,
         memoryStore,
         sqliteStore,
+        streamToMessage,
+        telegramTools,
+        typing,
       } from "@vybebot/ai";
+
+      assert.equal(typeof guards.promptInjection, "function");
+      assert.equal(typeof budget, "function");
+      assert.equal(typeof discordTools, "function");
+      assert.equal(typeof discordSnapshot, "function");
+      assert.equal(typeof telegramTools, "function");
+      assert.equal(typeof streamToMessage, "function");
+      assert.equal(typeof typing, "function");
+      assert.equal(ai.credits(), null);
 
       assert.equal(typeof memoryStore, "function");
       assert.equal(typeof sqliteStore, "function");
