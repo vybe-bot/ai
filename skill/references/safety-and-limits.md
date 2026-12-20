@@ -150,9 +150,10 @@ export async function handleGuardedRequest(
 - **Double cost with `deep: true` or `moderation`**: Deep prompt injection and `moderation()` each make an extra `"fast"` classification call per request unless you provide a custom `classifyFn`.
 - **Stream buffering latency**: `redactSecrets()` and `scrubSystemPrompt()` hold a small character tail while streaming so split tokens (like `Bearer ...` or leaked system spans) are scrubbed before reaching the user.
 - **Passing `AIStore` instead of `AIStoreUsage` to `budget({ store })`**: `budget` expects `store.usage` (`AIStoreUsage`), not the full `AIStore` returned by `sqliteStore()`.
+- **Untrusted retrieved content (`@vybebot/ai/ingest` / `createKnowledge`)**: `guards.promptInjection()` scans `role: "user"` messages only. Ingested chat arrives as tool output, so `kb.asTool()` screens retrieved chunks with `detectPromptInjection` (default `"drop"`) and wraps remaining passages in a quoted `<untrusted_knowledge>` block. Keep `discordChannels` visibility on `"auto"` so private channels never land in public namespaces, and never drop `op === "delete"` events in custom ingestion steps.
 - **Passing different options to `allow()` and `retryAfter()`**: Because `ai.cooldown` shares one sliding bucket per `userId`, pass the exact same `{ perMinute }` / `{ max, windowMs }` options to both `allow()` and `retryAfter()`.
 - **Forgetting `budget.record()`**: `check()` only reads usage; counters do not increment unless you call `record({ user, guild, usage })` after the AI call completes.
 - **Calling `ai.credits()` at startup**: `ai.credits()` is passive (updated from gateway response headers), so it returns `null` until at least one gateway call has finished.
 
 Go lower: [primitives](./primitives.md) and [API reference](./api-reference.md)
-Go higher: [createAssistant](./assistant.md) and [Discord and Telegram adapters](./adapters.md)
+Go higher: [Ingestion](./ingestion.md), [createAssistant](./assistant.md), and [Discord and Telegram adapters](./adapters.md)

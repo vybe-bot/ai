@@ -317,6 +317,9 @@ export function createSqliteStoreFromDb(db: DatabaseSync): InternalSqliteStore {
       async set(key, value) {
         setMetaSync(key, value);
       },
+      async delete(key) {
+        db.prepare("DELETE FROM ai_meta WHERE key = ?").run(key);
+      },
     },
   };
 }

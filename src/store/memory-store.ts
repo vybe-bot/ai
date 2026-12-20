@@ -67,6 +67,9 @@ export function memoryStore(): AIStore {
       async set(key, value) {
         meta.set(key, value);
       },
+      async delete(key) {
+        meta.delete(key);
+      },
     },
   };
 }

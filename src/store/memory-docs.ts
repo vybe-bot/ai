@@ -15,6 +15,17 @@ interface MemoryChunkRecord {
 
 const FTS_OPERATORS = new Set(["AND", "OR", "NOT", "NEAR"]);
 const CJK_REGEX = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const DEFAULT_KEYWORD_ONLY_COOLDOWN_MS = 10 * 60 * 1000;
+
+function docPriority(doc: StoredDocument): number {
+  const raw = doc.metadata?.priority;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : 0;
+}
+
+function docTimestamp(doc: StoredDocument): number {
+  const raw = doc.metadata?.timestamp;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : doc.createdAt;
+}
 
 function countSubstringOccurrences(haystack: string, needle: string): number {
   if (!needle) return 0;
@@ -59,7 +70,7 @@ function cloneEmbedding(embedding: Float32Array | null): Float32Array | null {
 export function createMemoryDocsStore(): AIStoreDocs {
   const docsByNamespace = new Map<string, Map<string, StoredDocument>>();
   const chunksByNamespace = new Map<string, MemoryChunkRecord[]>();
-  const keywordOnlyByNamespace = new Map<string, boolean>();
+  const keywordOnlyUntilByNamespace = new Map<string, number>();
   let nextChunkId = 1;
 
   function getNamespaceDocs(namespace: string): Map<string, StoredDocument> {
@@ -86,6 +97,7 @@ export function createMemoryDocsStore(): AIStoreDocs {
       chunks: readonly StoredChunkInput[],
     ): Promise<void> {
       const nsDocs = getNamespaceDocs(doc.namespace);
+      const prev = nsDocs.get(doc.id);
       nsDocs.set(doc.id, {
         namespace: doc.namespace,
         id: doc.id,
@@ -94,7 +106,7 @@ export function createMemoryDocsStore(): AIStoreDocs {
         ...(doc.metadata !== undefined
           ? { metadata: cloneMetadata(doc.metadata) }
           : {}),
-        createdAt: doc.createdAt,
+        createdAt: prev ? prev.createdAt : doc.createdAt,
       });
 
       const existing = getNamespaceChunks(doc.namespace).filter(
@@ -128,6 +140,72 @@ export function createMemoryDocsStore(): AIStoreDocs {
       return true;
     },
 
+    async removeWhere(
+      namespace: string,
+      filter: Record<string, unknown>,
+    ): Promise<string[]> {
+      const entries = Object.entries(filter);
+      if (entries.length === 0) return [];
+      const nsDocs = docsByNamespace.get(namespace);
+      if (!nsDocs || nsDocs.size === 0) return [];
+      const matchedIds: string[] = [];
+      for (const [id, doc] of nsDocs.entries()) {
+        if (!doc.metadata) continue;
+        if (entries.every(([key, value]) => doc.metadata![key] === value)) {
+          matchedIds.push(id);
+        }
+      }
+      if (matchedIds.length === 0) return [];
+      const idSet = new Set(matchedIds);
+      for (const id of matchedIds) {
+        nsDocs.delete(id);
+      }
+      const nsChunks = chunksByNamespace.get(namespace);
+      if (nsChunks) {
+        chunksByNamespace.set(
+          namespace,
+          nsChunks.filter((c) => !idSet.has(c.docId)),
+        );
+      }
+      return matchedIds;
+    },
+
+    async moveDocument(
+      fromNamespace: string,
+      toNamespace: string,
+      id: string,
+      nextMetadata?: Record<string, unknown>,
+    ): Promise<boolean> {
+      if (fromNamespace === toNamespace) return false;
+      const fromDocs = docsByNamespace.get(fromNamespace);
+      const doc = fromDocs?.get(id);
+      if (!doc || !fromDocs) return false;
+
+      const toDocs = getNamespaceDocs(toNamespace);
+      fromDocs.delete(id);
+      toDocs.set(id, {
+        ...doc,
+        namespace: toNamespace,
+        ...(nextMetadata !== undefined
+          ? { metadata: cloneMetadata(nextMetadata) }
+          : doc.metadata !== undefined
+            ? { metadata: cloneMetadata(doc.metadata) }
+            : {}),
+      });
+
+      const fromChunks = chunksByNamespace.get(fromNamespace) ?? [];
+      const moving = fromChunks.filter((c) => c.docId === id);
+      chunksByNamespace.set(
+        fromNamespace,
+        fromChunks.filter((c) => c.docId !== id),
+      );
+      const toChunks = getNamespaceChunks(toNamespace).filter(
+        (c) => c.docId !== id,
+      );
+      chunksByNamespace.set(toNamespace, [...toChunks, ...moving]);
+      return true;
+    },
+
     async listDocuments(
       namespace: string,
       opts?: { readonly limit?: number; readonly offset?: number },
@@ -156,8 +234,57 @@ export function createMemoryDocsStore(): AIStoreDocs {
       }));
     },
 
+    async listForEviction(
+      namespace: string,
+      limit: number,
+    ): Promise<StoredDocument[]> {
+      const safeLimit = Math.max(0, Math.floor(limit));
+      if (safeLimit === 0) return [];
+      const nsDocs = docsByNamespace.get(namespace);
+      if (!nsDocs || nsDocs.size === 0) return [];
+      const sorted = [...nsDocs.values()].sort((a, b) => {
+        const pa = docPriority(a);
+        const pb = docPriority(b);
+        if (pa !== pb) return pa - pb;
+        const ta = docTimestamp(a);
+        const tb = docTimestamp(b);
+        if (ta !== tb) return ta - tb;
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      });
+      return sorted.slice(0, safeLimit).map((doc) => ({
+        ...doc,
+        ...(doc.metadata !== undefined
+          ? { metadata: cloneMetadata(doc.metadata) }
+          : {}),
+      }));
+    },
+
     async countDocuments(namespace: string): Promise<number> {
       return docsByNamespace.get(namespace)?.size ?? 0;
+    },
+
+    async documentBytes(namespace: string, id: string): Promise<number> {
+      const doc = docsByNamespace.get(namespace)?.get(id);
+      if (!doc) return 0;
+      let total = 0;
+      if (doc.title !== undefined) {
+        total += Buffer.byteLength(doc.title, "utf8");
+      }
+      if (doc.metadata !== undefined) {
+        total += Buffer.byteLength(JSON.stringify(doc.metadata), "utf8");
+      }
+      const nsChunks = chunksByNamespace.get(namespace);
+      if (nsChunks) {
+        for (const chunk of nsChunks) {
+          if (chunk.docId === id) {
+            total += Buffer.byteLength(chunk.text, "utf8");
+            if (chunk.embedding) {
+              total += chunk.embedding.byteLength;
+            }
+          }
+        }
+      }
+      return total;
     },
 
     async namespaceBytes(namespace: string): Promise<number> {
@@ -307,12 +434,112 @@ export function createMemoryDocsStore(): AIStoreDocs {
       });
     },
 
+    async listChunksForDoc(
+      namespace: string,
+      docId: string,
+    ): Promise<StoredChunkMatch[]> {
+      const nsChunks = chunksByNamespace.get(namespace);
+      const nsDocs = docsByNamespace.get(namespace);
+      if (!nsChunks || !nsDocs) return [];
+      const doc = nsDocs.get(docId);
+      if (!doc) return [];
+      return nsChunks
+        .filter((c) => c.docId === docId)
+        .sort((a, b) => a.ord - b.ord)
+        .map((chunk) => ({
+          id: chunk.id,
+          docId: chunk.docId,
+          ...(doc.title !== undefined ? { title: doc.title } : {}),
+          text: chunk.text,
+          score: 0,
+          ...(doc.metadata !== undefined
+            ? { metadata: cloneMetadata(doc.metadata) }
+            : {}),
+          embedding: cloneEmbedding(chunk.embedding),
+        }));
+    },
+
+    async listChunksWithoutEmbedding(
+      namespace: string,
+      limit: number,
+    ): Promise<StoredChunkMatch[]> {
+      const safeLimit = Math.max(0, Math.floor(limit));
+      if (safeLimit === 0) return [];
+      const nsChunks = chunksByNamespace.get(namespace);
+      const nsDocs = docsByNamespace.get(namespace);
+      if (!nsChunks || nsChunks.length === 0 || !nsDocs) return [];
+      const missing = nsChunks
+        .filter((c) => c.embedding === null || c.embedding.length === 0)
+        .sort((a, b) => a.id - b.id)
+        .slice(0, safeLimit);
+      return missing.map((chunk) => {
+        const doc = nsDocs.get(chunk.docId);
+        return {
+          id: chunk.id,
+          docId: chunk.docId,
+          ...(doc?.title !== undefined ? { title: doc.title } : {}),
+          text: chunk.text,
+          score: 0,
+          ...(doc?.metadata !== undefined
+            ? { metadata: cloneMetadata(doc.metadata) }
+            : {}),
+          embedding: null,
+        };
+      });
+    },
+
+    async updateChunkEmbeddings(
+      updates: readonly { readonly id: number; readonly embedding: Float32Array }[],
+    ): Promise<void> {
+      if (updates.length === 0) return;
+      const byId = new Map<number, Float32Array>();
+      for (const u of updates) {
+        byId.set(u.id, cloneEmbedding(u.embedding)!);
+      }
+      for (const [ns, chunks] of chunksByNamespace.entries()) {
+        let changed = false;
+        const next = chunks.map((c) => {
+          const emb = byId.get(c.id);
+          if (!emb) return c;
+          changed = true;
+          return { ...c, embedding: emb };
+        });
+        if (changed) {
+          chunksByNamespace.set(ns, next);
+        }
+      }
+    },
+
+    async getKeywordOnlyUntil(namespace: string): Promise<number | null> {
+      const until = keywordOnlyUntilByNamespace.get(namespace);
+      return until !== undefined && until > 0 ? until : null;
+    },
+
+    async setKeywordOnlyUntil(
+      namespace: string,
+      untilMs: number | null,
+    ): Promise<void> {
+      if (untilMs !== null && untilMs > 0) {
+        keywordOnlyUntilByNamespace.set(namespace, Math.floor(untilMs));
+      } else {
+        keywordOnlyUntilByNamespace.delete(namespace);
+      }
+    },
+
     async isKeywordOnly(namespace: string): Promise<boolean> {
-      return keywordOnlyByNamespace.get(namespace) === true;
+      const until = keywordOnlyUntilByNamespace.get(namespace);
+      return until !== undefined && Date.now() < until;
     },
 
     async setKeywordOnly(namespace: string, value: boolean): Promise<void> {
-      keywordOnlyByNamespace.set(namespace, value);
+      if (value) {
+        keywordOnlyUntilByNamespace.set(
+          namespace,
+          Date.now() + DEFAULT_KEYWORD_ONLY_COOLDOWN_MS,
+        );
+      } else {
+        keywordOnlyUntilByNamespace.delete(namespace);
+      }
     },
   };
 }

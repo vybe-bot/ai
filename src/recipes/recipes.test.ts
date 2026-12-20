@@ -242,7 +242,7 @@ describe("L4 recipes", () => {
     });
     expect(userReplies).toHaveLength(2);
 
-    // Clicking Call Staff pings staffRoleIds
+    // Clicking Call Staff pings staffRoleIds and pauses the bot in that ticket
     const buttonReplies: any[] = [];
     await discord.emit("interactionCreate", {
       customId: CALL_STAFF_CUSTOM_ID,
@@ -250,6 +250,81 @@ describe("L4 recipes", () => {
       reply: async (p: unknown) => { buttonReplies.push(p); },
     });
     expect(buttonReplies[0].content).toContain("<@&role-staff>");
+
+    await discord.emit("messageCreate", {
+      id: "m-5",
+      content: "Are you still there?",
+      guildId: "g-1",
+      channelId: "t-1",
+      author: { id: "u-1", username: "Alice" },
+      member: { roles: ["role-member"] },
+      channel: { id: "t-1", name: "ticket-1" },
+      reply: async (p: unknown) => { userReplies.push(p); },
+    });
+    expect(userReplies).toHaveLength(2);
+  });
+
+  it("ticketSupport exposes escalate_to_staff tool and calls onClose hook", async () => {
+    const store = memoryStore();
+    const client = createAI({ provider: "openai", apiKey: "sk-mock", onError: false });
+    const onClose = vi.fn();
+    const model = makeMockModel((n) => {
+      if (n === 1) {
+        return {
+          finishReason: "tool-calls",
+          toolCalls: [
+            {
+              toolCallId: "tc-esc",
+              toolName: "escalate_to_staff",
+              input: JSON.stringify({ reason: "User asked for human" }),
+            },
+          ],
+        };
+      }
+      return { text: "I've escalated this to our staff team." };
+    });
+
+    const sent: unknown[] = [];
+    const recipe = ticketSupport({
+      store,
+      client,
+      model,
+      isTicketChannel: () => true,
+      staffRoleIds: ["role-staff"],
+      pauseMinutes: 15,
+      onClose,
+    });
+    const discord = createFakeDiscordClient("bot-1");
+    recipe.register(discord);
+
+    const replies: any[] = [];
+    await discord.emit("messageCreate", {
+      id: "m-esc",
+      content: "I want a human please",
+      guildId: "g-1",
+      channelId: "t-esc",
+      author: { id: "u-1", username: "Alice" },
+      member: { roles: ["role-member"] },
+      channel: {
+        id: "t-esc",
+        name: "ticket-esc",
+        send: async (p: unknown) => { sent.push(p); },
+      },
+      reply: async (p: unknown) => { replies.push(p); },
+    });
+
+    expect(sent).toEqual(["<@&role-staff> — Reason: User asked for human"]);
+    const pauseState = await store.profiles.get("recipe:ticket-pause", "t-esc");
+    expect(typeof pauseState?.pausedUntil).toBe("number");
+    expect((pauseState?.pausedUntil as number) > Date.now()).toBe(true);
+
+    await recipe.closeTicket({
+      ticketId: "t-esc",
+      guildId: "g-1",
+      transcript: [{ author: "Alice", text: "I want a human please" }],
+      resolvedBy: "staff-1",
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it("serverHelper supports /ask teach/forget/list/question, admin checks, and guild Discord tools + snapshot", async () => {

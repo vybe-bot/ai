@@ -25,6 +25,7 @@ export {
   setAIErrorHandler,
 } from "./errors.js";
 export {
+  detectPromptInjection,
   guards,
   moderation,
   promptInjection,
@@ -45,16 +46,20 @@ export {
   chunkText,
   createKnowledge,
   escapeFts5Query,
+  formatUntrustedKnowledgeContext,
+  isEmbeddingUnavailableError,
   type Knowledge,
   type KnowledgeChunkOptions,
   type KnowledgeDocumentInput,
   type KnowledgeListOptions,
   type KnowledgeOptions,
+  type KnowledgeReembedOptions,
   type KnowledgeSearchOptions,
   type KnowledgeSearchResult,
   type KnowledgeSearchToolArgs,
   type KnowledgeSearchToolOptions,
   type KnowledgeSearchToolOutput,
+  type KnowledgeSearchToolResult,
 } from "./knowledge.js";
 export { createMemory } from "./memory.js";
 export {

@@ -93,11 +93,30 @@ try {
       import { vybe, createVybeModels } from "@vybebot/ai/models";
       import { generateText, streamText, Output, ToolLoopAgent, wrapLanguageModel } from "@vybebot/ai/core";
       import { createAssistant } from "@vybebot/ai/assistant";
-      import { discord } from "@vybebot/ai/discord";
+      import {
+        createIngestor,
+        dropBots,
+        minLength,
+        groupByThread,
+        redactPII,
+        summarizeTickets,
+        tickets,
+        webPage,
+      } from "@vybebot/ai/ingest";
+      import { discord, discordChannels } from "@vybebot/ai/discord";
       import { telegram } from "@vybebot/ai/telegram";
       import { recipes } from "@vybebot/ai/recipes";
 
       assert.equal(typeof createAssistant, "function");
+      assert.equal(typeof createIngestor, "function");
+      assert.equal(typeof dropBots, "function");
+      assert.equal(typeof minLength, "function");
+      assert.equal(typeof groupByThread, "function");
+      assert.equal(typeof redactPII, "function");
+      assert.equal(typeof summarizeTickets, "function");
+      assert.equal(typeof tickets, "function");
+      assert.equal(typeof webPage, "function");
+      assert.equal(typeof discordChannels, "function");
       assert.equal(typeof discord.attach, "function");
       assert.equal(typeof discord.replyTo, "function");
       assert.equal(typeof telegram.attach, "function");
@@ -179,7 +198,8 @@ try {
       const { vybe } = require("@vybebot/ai/models");
       const { generateText } = require("@vybebot/ai/core");
       const { createAssistant } = require("@vybebot/ai/assistant");
-      const { discord } = require("@vybebot/ai/discord");
+      const { createIngestor, tickets, webPage } = require("@vybebot/ai/ingest");
+      const { discord, discordChannels } = require("@vybebot/ai/discord");
       const { telegram } = require("@vybebot/ai/telegram");
       const { recipes } = require("@vybebot/ai/recipes");
       assert.equal(typeof ai.chat, "function");
@@ -188,6 +208,10 @@ try {
       assert.equal(typeof vybe.model, "function");
       assert.equal(typeof generateText, "function");
       assert.equal(typeof createAssistant, "function");
+      assert.equal(typeof createIngestor, "function");
+      assert.equal(typeof tickets, "function");
+      assert.equal(typeof webPage, "function");
+      assert.equal(typeof discordChannels, "function");
       assert.equal(typeof discord.attach, "function");
       assert.equal(typeof telegram.attach, "function");
       assert.equal(typeof recipes.aiChannel, "function");

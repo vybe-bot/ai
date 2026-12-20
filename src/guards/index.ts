@@ -5,6 +5,7 @@ import {
   type ModerationOptions,
 } from "./moderation.js";
 import {
+  detectPromptInjection,
   promptInjection,
   type PromptInjectionAction,
   type PromptInjectionClassifyFn,
@@ -27,6 +28,7 @@ export const guards = {
 } as const;
 
 export {
+  detectPromptInjection,
   promptInjection,
   redactSecrets,
   scrubSystemPrompt,

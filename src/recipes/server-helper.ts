@@ -1,4 +1,5 @@
 import { createAssistant, type Assistant, type AssistantContext, type AssistantModelConfig } from "../assistant.js";
+import type { Ingestor } from "../ingest/types.js";
 import { createKnowledge, type Knowledge } from "../knowledge.js";
 import { discordSnapshot, discordTools, type DiscordGuildLike, type DiscordMemberLike } from "../platform/discord-tools.js";
 import type { AIStore } from "../store/index.js";
@@ -12,7 +13,6 @@ export interface ServerHelperCommand {
   readonly description: string;
   readonly options?: readonly Record<string, unknown>[];
 }
-
 export interface ServerHelperInteractionLike {
   readonly commandName?: string;
   readonly guildId?: string | null;
@@ -25,7 +25,6 @@ export interface ServerHelperInteractionLike {
   deferReply?(opts?: { ephemeral?: boolean }): Promise<unknown>;
   editReply?(opts: string | { content: string }): Promise<unknown>;
 }
-
 export interface ServerHelperMessageLike {
   readonly id: string;
   readonly content: string;
@@ -37,21 +36,19 @@ export interface ServerHelperMessageLike {
   readonly mentions?: { has?(id: string): boolean; readonly users?: { has?(id: string): boolean } } | null;
   reply(opts: string | { content: string }): Promise<unknown>;
 }
-
 export interface ServerHelperDiscordClient {
   readonly user?: { readonly id: string } | null;
   on(event: "interactionCreate", listener: (interaction: any) => unknown): unknown;
   on(event: "messageCreate", listener: (message: any) => unknown): unknown;
 }
-
 export interface ServerHelperOptions {
   readonly store?: AIStore;
   readonly client?: AIClient;
   readonly model?: AssistantModelConfig;
   readonly persona?: string | ((ctx: AssistantContext) => string | Promise<string>);
   readonly adminRoleIds?: readonly string[];
+  readonly ingest?: Ingestor;
 }
-
 export interface ServerHelperRecipe {
   readonly assistant: Assistant;
   readonly commands: readonly ServerHelperCommand[];
@@ -73,13 +70,15 @@ function isAdmin(member: DiscordMemberLike | null | undefined, adminRoleIds?: re
 export function serverHelper(options: ServerHelperOptions = {}): ServerHelperRecipe {
   const store = options.store ?? memoryStore();
   const kbCache = new Map<string, Knowledge>();
-  const kbFor = (guildId: string) => kbCache.get(guildId) ?? kbCache.set(guildId, createKnowledge({ store, namespace: `guild:${guildId}` })).get(guildId)!;
-
+  const kbFor = (guildId: string) =>
+    options.ingest
+      ? options.ingest.knowledge(`${guildId}:public`)
+      : (kbCache.get(guildId) ?? kbCache.set(guildId, createKnowledge({ store, namespace: `guild:${guildId}` })).get(guildId)!);
   const assistant = createAssistant({
     store,
     client: options.client,
     model: options.model,
-    knowledge: { store, namespace: (ctx) => `guild:${ctx.guildId ?? "global"}` },
+    knowledge: options.ingest ?? { store, namespace: (ctx) => `guild:${ctx.guildId ?? "global"}` },
     persona: async (ctx) => {
       const base = typeof options.persona === "function"
         ? await options.persona(ctx)

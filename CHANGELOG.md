@@ -5,6 +5,25 @@ All notable changes to `@vybebot/ai` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-20
+
+### Added
+- L2 `@vybebot/ai/ingest`: `createIngestor({ store, sources, steps, route? })` keeps a knowledge base in sync inside the bot process, with backfill cursors, live edits and deletes, batching, retries, priority-aware eviction, keyword-only recovery, and `public` / `staff` namespace separation. Ingestor methods: `start()`, `stop()`, `push()`, `resync()`, `reembed()`, `knowledge(namespace)`, `status()`.
+- Ingest sources: `tickets()` (`close`, `reopen`), `webPage(url, { every })` (polling with `ETag` / `Last-Modified` and heading split), and custom `IngestSource` objects (`poll` or push).
+- Ingest steps: `dropBots()`, `minLength(n)`, `dropCommands(prefixes?)`, `groupByThread({ windowMin })`, `redactPII()`, `dropPromptInjection()`, `summarizeTickets({ model? })` (anonymizes before storing, falls back to the raw transcript when AI is unavailable), and `tag(fn)`.
+- `discordChannels(client, options)` in `@vybebot/ai/discord`: backfill and live sync for Discord channels and threads, including embed titles, descriptions, and fields. `visibility: "auto"` routes a channel to `public` only when `@everyone` can view it, sends private threads and channels with missing permission info to `staff`, and re-routes on `channelUpdate`. Also exports `resolveChannelVisibility` and `isPrivateThread`.
+- `createAssistant({ knowledge })` accepts an `Ingestor` (searches `<guild>:public`, plus `<guild>:staff` when `context.isStaff` is true) and a list of namespaces; several namespaces are searched together through one `search_knowledge` tool.
+- `ticketSupport` gains `knowledge` (a `Knowledge` or `Ingestor`), `onClose` and `closeTicket()` for feeding closed tickets to `tickets()`, and a default `escalate_to_staff` tool (`escalateTool: false` to turn it off) that pings staff and pauses the bot in the ticket. `serverHelper` accepts `ingest`.
+- `Knowledge` gains `removeWhere(filter)`, `listForEviction()`, `bytes()`, `isKeywordOnly()`, and `reembed({ force?, batchSize? })`, plus options `embedBatchSize`, `keywordOnlyCooldownMs`, `onEmbeddingRecovered`, `onDimensionChange`, and `screenPromptInjection` (`"drop"`, `"flag"` or `false`). A change in embedding dimensions triggers an automatic re-embed.
+- `formatUntrustedKnowledgeContext`, `isEmbeddingUnavailableError`, and `detectPromptInjection` exports.
+- `"embed"` model tier, and `vybe.embeddingModel({ tier, headers })`.
+- `skill/references/ingestion.md` agent reference.
+
+### Changed
+- `knowledge.asTool()` output is now `{ results, context, flaggedCount? }`: `results` lists ids, titles, scores, and metadata without passage text, and the passages are in `context`, quoted as untrusted reference data. Passages that look like prompt injection are left out and counted in `flaggedCount`. Code that read `results[i].text` from the tool output should read `context` instead.
+- An embedding outage while adding documents no longer switches the namespace to keyword-only; the keyword-only fallback now uses a cooldown (`keywordOnlyCooldownMs`) and recovers on its own.
+- `ticketSupport`'s default persona tells the model to call `escalate_to_staff` instead of only suggesting staff, and the "Call Staff" button now also pauses the bot in that ticket.
+
 ## [1.1.0] - 2026-12-17
 
 ### Added

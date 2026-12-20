@@ -46,6 +46,7 @@ export {
 export {
   CALL_STAFF_CUSTOM_ID,
   ticketSupport,
+  type TicketClosePayload,
   type TicketDiscordClient,
   type TicketInteractionLike,
   type TicketMemberLike,
