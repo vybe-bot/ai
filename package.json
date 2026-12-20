@@ -1,6 +1,6 @@
 {
   "name": "@vybebot/ai",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Provider-agnostic AI client and bot helpers for VybeBot (Discord and Telegram bots).",
   "license": "Apache-2.0",
   "repository": {

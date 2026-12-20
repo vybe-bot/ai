@@ -393,6 +393,35 @@ interface PendingRunState {
   readonly expiresAt: number;
 }
 
+const KNOWLEDGE_TOOL = "search_knowledge";
+
+function isKnowledgeToolPart(part: unknown): boolean {
+  return (
+    typeof part === "object" &&
+    part !== null &&
+    (part as { toolName?: unknown }).toolName === KNOWLEDGE_TOOL
+  );
+}
+
+/**
+ * Removes search_knowledge calls and their results from history, as a pair.
+ * Dropping only the results leaves tool calls without results, and the AI SDK
+ * then rejects every later prompt in the thread (MissingToolResultsError).
+ */
+export function stripKnowledgeToolHistory(messages: readonly ModelMessage[]): ModelMessage[] {
+  const out: ModelMessage[] = [];
+  for (const message of messages) {
+    if ((message.role !== "assistant" && message.role !== "tool") || !Array.isArray(message.content)) {
+      out.push(message);
+      continue;
+    }
+    const content = (message.content as unknown[]).filter((part) => !isKnowledgeToolPart(part));
+    if (content.length === message.content.length) out.push(message);
+    else if (content.length > 0) out.push({ ...message, content } as ModelMessage);
+  }
+  return out;
+}
+
 export function createAssistant(config: AssistantConfig): Assistant {
   const client = config.client ?? ai;
   const resolvedStore: AIStore =
@@ -699,16 +728,7 @@ export function createAssistant(config: AssistantConfig): Assistant {
         // strip search_knowledge tool results when serving a non-staff request on an Ingestor.
         const history =
           isIngestor(config.knowledge) && ctx.context?.isStaff !== true
-            ? rawHistory.filter((m) => {
-                if (m.role !== "tool" || !Array.isArray(m.content)) return true;
-                return !m.content.some(
-                  (part) =>
-                    typeof part === "object" &&
-                    part !== null &&
-                    "toolName" in part &&
-                    (part as { toolName?: unknown }).toolName === "search_knowledge",
-                );
-              })
+            ? stripKnowledgeToolHistory(rawHistory)
             : rawHistory;
 
         const personaText =
