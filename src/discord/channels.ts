@@ -455,6 +455,7 @@ export function discordChannels(
         ...(parentChannelId ? { parentChannelId } : {}),
         ...(channel.name ? { channelName: channel.name } : {}),
         ...(isThread ? { threadId: channelId } : {}),
+        ...(isPrivateThread(channel) ? { isPrivateThread: true } : {}),
         ...(msg.author?.id ? { authorId: msg.author.id } : {}),
         ...(msg.author?.globalName ?? msg.author?.username
           ? { authorName: msg.author?.globalName ?? msg.author?.username }
@@ -465,6 +466,48 @@ export function discordChannels(
         ...(url ? { url } : {}),
       },
     };
+  }
+
+  function findChannelById(id: string): DiscordSourceChannelLike | undefined {
+    const guildsCache = client.guilds?.cache;
+    if (!guildsCache) return undefined;
+    for (const guild of guildsCache.values()) {
+      const found = guild.channels?.cache?.get?.(id);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  async function rerouteChannelAndChildren(
+    ctx: SourceContext,
+    channel: DiscordSourceChannelLike,
+    nextVis: string,
+  ): Promise<void> {
+    await ctx.reroute?.({ channelId: channel.id }, { visibility: nextVis });
+    await ctx.reroute?.({ parentChannelId: channel.id }, (doc) => {
+      // Never promote a private thread when its parent becomes public.
+      if (doc.metadata?.isPrivateThread === true) {
+        return { visibility: "staff" };
+      }
+      // When a parent becomes staff-only, all of its child threads must be staff-only.
+      if (nextVis === "staff") {
+        return { visibility: "staff" };
+      }
+      const threadId =
+        typeof doc.metadata?.threadId === "string"
+          ? doc.metadata.threadId
+          : undefined;
+      if (!threadId) return null;
+      const threadCh = findChannelById(threadId);
+      if (!threadCh) {
+        // Unknown/uncached thread: fail closed on promotion.
+        return null;
+      }
+      if (isPrivateThread(threadCh)) {
+        return { visibility: "staff" };
+      }
+      return { visibility: resolveChannelVisibility(threadCh, visibilitySetting) };
+    });
   }
 
   function collectTargetChannels(): DiscordSourceChannelLike[] {
@@ -479,10 +522,6 @@ export function discordChannels(
         if (!ch.messages?.fetch) continue;
         if (matchesChannel(ch, options.channels)) {
           results.push(ch);
-          lastVisibilityByChannel.set(
-            ch.id,
-            resolveChannelVisibility(ch, visibilitySetting),
-          );
         }
       }
     }
@@ -576,14 +615,30 @@ export function discordChannels(
       const cutoffMs = Date.now() - maxAgeDays * 86_400_000;
       let totalFetched = 0;
 
-      for (let i = startIdx; i < channels.length; i++) {
-        if (ctx.signal.aborted || totalFetched >= maxMessages) break;
+      // Always reconcile stored visibility & run offline catch-up for EVERY selected channel
+      // (including channels before the saved historical pagination cursor).
+      for (let i = 0; i < channels.length; i++) {
+        if (ctx.signal.aborted) break;
         const channel = channels[i];
+        const currentVis = resolveChannelVisibility(channel, visibilitySetting);
+        const persistedVis = await ctx.getMeta?.(`vis:${channel.id}`);
+        if (persistedVis !== currentVis && visibilitySetting === "auto") {
+          try {
+            await rerouteChannelAndChildren(ctx, channel, currentVis);
+            await ctx.setMeta?.(`vis:${channel.id}`, currentVis);
+            lastVisibilityByChannel.set(channel.id, currentVis);
+          } catch {
+            // Keep persistedVis stale so the next restart/update retries reconciliation.
+          }
+        } else {
+          lastVisibilityByChannel.set(channel.id, currentVis);
+          if (persistedVis === null) {
+            await ctx.setMeta?.(`vis:${channel.id}`, currentVis);
+          }
+        }
 
-        // Catch up messages sent while the bot was offline using saved lastSeenId.
         const savedLastSeen = await ctx.getMeta?.(`last_seen:${channel.id}`);
-        const backfillDone = (await ctx.getMeta?.(`backfill_done:${channel.id}`)) === "1";
-        if (savedLastSeen) {
+        if (savedLastSeen && totalFetched < maxMessages) {
           let after = savedLastSeen;
           let newestSeen = savedLastSeen;
           while (!ctx.signal.aborted && totalFetched < maxMessages) {
@@ -601,23 +656,30 @@ export function discordChannels(
               totalFetched++;
             }
             if (catchupEvents.length > 0) {
+              // Yield catch-up without overwriting the historical pagination cursor.
               yield {
                 events: catchupEvents,
-                cursor: JSON.stringify({
-                  channelId: channel.id,
-                  ...(i === startIdx && startBefore ? { before: startBefore } : {}),
-                }),
+                cursor: cursor ?? "",
               };
               await ctx.setMeta?.(`last_seen:${channel.id}`, newestSeen);
             }
-            after = orderedAsc[orderedAsc.length - 1]?.id ?? after;
-            if (missed.length < PAGE_SIZE) break;
-          }
-          if (backfillDone) {
-            continue;
+            const lastProcessed = catchupEvents[catchupEvents.length - 1]?.id;
+            after = lastProcessed ?? after;
+            if (missed.length < PAGE_SIZE || catchupEvents.length < missed.length) break;
           }
         }
+      }
 
+      // Historical pagination resumes at `startIdx` / `startBefore`.
+      for (let i = startIdx; i < channels.length; i++) {
+        if (ctx.signal.aborted || totalFetched >= maxMessages) break;
+        const channel = channels[i];
+        const backfillDone = (await ctx.getMeta?.(`backfill_done:${channel.id}`)) === "1";
+        if (backfillDone) {
+          continue;
+        }
+
+        const savedLastSeen = await ctx.getMeta?.(`last_seen:${channel.id}`);
         let before = i === startIdx ? startBefore : undefined;
         let newestInChannel = savedLastSeen ?? null;
         let reachedEnd = false;
@@ -635,6 +697,7 @@ export function discordChannels(
           );
           const events: IngestEvent[] = [];
           let hitCutoff = false;
+          let lastProcessedId: string | undefined;
 
           for (const msg of ordered) {
             if (totalFetched >= maxMessages) break;
@@ -647,14 +710,17 @@ export function discordChannels(
             if (upsert) {
               events.push(upsert);
             }
+            lastProcessedId = msg.id;
             if (!newestInChannel || isNewerSnowflake(msg.id, newestInChannel)) {
               newestInChannel = msg.id;
             }
             totalFetched++;
           }
 
-          const oldest = ordered[ordered.length - 1];
-          before = oldest?.id;
+          // Advance cursor strictly past the last PROCESSED message (not oldest fetched if maxMessages stopped mid-page).
+          if (lastProcessedId) {
+            before = lastProcessedId;
+          }
           const nextCursor = JSON.stringify({
             channelId: channel.id,
             before,
@@ -666,7 +732,8 @@ export function discordChannels(
               await ctx.setMeta?.(`last_seen:${channel.id}`, newestInChannel);
             }
           }
-          if (hitCutoff || msgs.length < PAGE_SIZE || !before) {
+          const stoppedEarly = totalFetched >= maxMessages && !hitCutoff && events.length < ordered.length;
+          if (hitCutoff || (!stoppedEarly && msgs.length < PAGE_SIZE) || !before) {
             reachedEnd = true;
             break;
           }
@@ -677,7 +744,10 @@ export function discordChannels(
       }
     },
 
-    watch(ctx: SourceContext, emit: (event: IngestEvent) => void): () => void {
+    watch(
+      ctx: SourceContext,
+      emit: (event: IngestEvent, onCommit?: () => Promise<void> | void) => void,
+    ): () => void {
       if (!checkIntentOnce(ctx)) {
         return () => {};
       }
@@ -687,8 +757,15 @@ export function discordChannels(
         if (!isTargetChannel(ch, msg.guildId)) return;
         const upsert = toUpsert(msg, ch!);
         if (upsert) {
-          emit(upsert);
-          void ctx.setMeta?.(`last_seen:${ch!.id}`, msg.id);
+          const chId = ch!.id;
+          const msgId = msg.id;
+          // Persist last_seen ONLY after the engine acknowledges the durable write.
+          emit(upsert, async () => {
+            const current = await ctx.getMeta?.(`last_seen:${chId}`);
+            if (!current || isNewerSnowflake(msgId, current)) {
+              await ctx.setMeta?.(`last_seen:${chId}`, msgId);
+            }
+          });
         }
       };
 
@@ -766,16 +843,15 @@ export function discordChannels(
           lastVisibilityByChannel.get(newChannel.id) ??
           resolveChannelVisibility(oldChannel, visibilitySetting);
         const nextVis = resolveChannelVisibility(newChannel, visibilitySetting);
-        lastVisibilityByChannel.set(newChannel.id, nextVis);
         if (prevVis !== nextVis) {
-          void ctx.reroute?.(
-            { channelId: newChannel.id },
-            { visibility: nextVis },
-          );
-          void ctx.reroute?.(
-            { parentChannelId: newChannel.id },
-            { visibility: nextVis },
-          );
+          void rerouteChannelAndChildren(ctx, newChannel, nextVis)
+            .then(async () => {
+              lastVisibilityByChannel.set(newChannel.id, nextVis);
+              await ctx.setMeta?.(`vis:${newChannel.id}`, nextVis);
+            })
+            .catch(() => {
+              // Do NOT advance cached/persisted visibility if reroute failed; next restart/update retries.
+            });
         }
       };
 

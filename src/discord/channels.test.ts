@@ -268,12 +268,118 @@ describe("discordChannels source", () => {
     expect(await ingestor.knowledge("g1:public").count()).toBe(0);
     expect(await ingestor.knowledge("g1:staff").count()).toBe(2);
 
+    // Flip parent back private -> public: private thread MUST stay in staff!
+    emit("channelUpdate", parentPriv, parentPub);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(await ingestor.knowledge("g1:public").count()).toBe(1);
+    expect(await ingestor.knowledge("g1:staff").count()).toBe(1);
+
+    // Flip parent back to private before delete.
+    emit("channelUpdate", parentPub, parentPriv);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(await ingestor.knowledge("g1:staff").count()).toBe(2);
+
     // Delete parent channel: both child thread docs are removed via parentChannelId.
     emit("channelDelete", parentPriv);
     await new Promise((r) => setTimeout(r, 80));
     expect(await ingestor.knowledge("g1:staff").count()).toBe(0);
 
     await ingestor.stop();
+  });
+
+  it("reconciles offline visibility changes even after backfill_done and catches up earlier channels before cursor", async () => {
+    let chAPublic = true;
+    let restart = false;
+    const chA: DiscordSourceChannelLike = {
+      id: "ch-a",
+      name: "alpha",
+      guildId: "g1",
+      permissionsFor: () => ({ has: (p) => chAPublic && p === "ViewChannel" }),
+      messages: {
+        fetch: vi.fn(async (opts: { before?: string; after?: string }) => {
+          if (!restart && !opts.after) {
+            return [
+              {
+                id: "10",
+                content: "Alpha initial public message",
+                createdTimestamp: Date.now() - 5000,
+                guildId: "g1",
+                channelId: "ch-a",
+                author: { id: "u1", bot: false },
+              },
+            ];
+          }
+          if (restart && opts.after === "10") {
+            return [
+              {
+                id: "11",
+                content: "Alpha message sent while offline",
+                createdTimestamp: Date.now() - 1000,
+                guildId: "g1",
+                channelId: "ch-a",
+                author: { id: "u1", bot: false },
+              },
+            ];
+          }
+          return [];
+        }),
+      },
+    };
+    const chB: DiscordSourceChannelLike = {
+      id: "ch-b",
+      name: "beta",
+      guildId: "g1",
+      permissionsFor: () => ({ has: (p) => p === "ViewChannel" }),
+      messages: {
+        fetch: vi.fn(async () =>
+          !restart
+            ? [
+                {
+                  id: "20",
+                  content: "Beta initial public message",
+                  createdTimestamp: Date.now() - 4000,
+                  guildId: "g1",
+                  channelId: "ch-b",
+                  author: { id: "u1", bot: false },
+                },
+              ]
+            : [],
+        ),
+      },
+    };
+
+    const { client } = makeFakeClient({
+      intents: (1 << 9) | (1 << 15),
+      channels: [chA, chB],
+    });
+    const store = memoryStore();
+
+    const ing1 = createIngestor({
+      store,
+      sources: [discordChannels(client, { channels: ["alpha", "beta"] })],
+      knowledge: { embeddings: false },
+      batch: { maxEvents: 10, maxWaitMs: 5 },
+    });
+    await ing1.start();
+    await new Promise((r) => setTimeout(r, 80));
+    await ing1.stop();
+    expect(await ing1.knowledge("g1:public").count()).toBe(2);
+
+    // While offline: alpha goes private AND receives a new message; saved cursor points to ch-b!
+    chAPublic = false;
+    restart = true;
+    const ing2 = createIngestor({
+      store,
+      sources: [discordChannels(client, { channels: ["alpha", "beta"] })],
+      knowledge: { embeddings: false },
+      batch: { maxEvents: 10, maxWaitMs: 5 },
+    });
+    await ing2.start();
+    await new Promise((r) => setTimeout(r, 100));
+    await ing2.stop();
+
+    expect(await ing2.knowledge("g1:public").count()).toBe(1); // beta only
+    expect(await ing2.knowledge("g1:staff").count()).toBe(2); // alpha initial (moved) + alpha offline
   });
 
   it("catches up missed messages on restart via after: lastSeenId", async () => {

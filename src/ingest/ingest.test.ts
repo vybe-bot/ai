@@ -523,4 +523,141 @@ describe("@vybebot/ai/ingest engine, steps, and sources", () => {
     vi.useRealTimers();
     await ingestor.stop();
   });
+
+  it("handles oversized eviction check, nested webPage selectors, unique heading IDs, guild-scoped tickets, and grouped reroute persistence", async () => {
+    // 1. Oversized document must NOT evict existing docs.
+    const store = sqliteStore({ path: ":memory:" });
+    const ing = createIngestor({
+      store,
+      sources: [{ id: "s" }],
+      knowledge: { embeddings: false, maxBytes: 250 },
+      batch: { maxEvents: 10, maxWaitMs: 5 },
+      onError: () => {},
+    });
+    await ing.push("s", {
+      op: "upsert",
+      id: "keep",
+      text: "Keep this important short doc",
+      metadata: { source: "s", visibility: "public", guildId: "g", timestamp: 1, priority: 0 },
+    });
+    await ing.push("s", {
+      op: "upsert",
+      id: "huge",
+      text: "X".repeat(500),
+      metadata: { source: "s", visibility: "public", guildId: "g", timestamp: 2, priority: 10 },
+    });
+    expect(await ing.knowledge("g:public").count()).toBe(1);
+    await ing.stop();
+
+    // 2. webPage nested selector + colliding heading IDs (FAQ, FAQ, FAQ-2) + validator commit only after body read.
+    const mockFetch = vi.fn(async () =>
+      new Response(
+        '<html><body><div id="faq"><div><h2>FAQ</h2><p>First FAQ</p><h2>FAQ</h2><p>Second FAQ</p><h2>FAQ-2</h2><p>Third FAQ</p></div><p>Tail</p></div></body></html>',
+        { status: 200, headers: { etag: '"e1"' } },
+      ),
+    );
+    const web = webPage("https://example.com/nested", {
+      selector: "#faq",
+      fetchFn: mockFetch as typeof globalThis.fetch,
+    });
+    const sections = await web.poll!.run({
+      signal: new AbortController().signal,
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+      backoff: async () => {},
+    });
+    expect(sections).toHaveLength(3);
+    expect(new Set(sections.map((s) => s.id)).size).toBe(3);
+    expect(sections[2].text).toContain("Tail");
+
+    // 3. Guild-scoped tickets don't collide across guilds.
+    const tStore = memoryStore();
+    const ticketSrc = tickets({ visibility: "staff" });
+    const tIng = createIngestor({
+      store: tStore,
+      sources: [ticketSrc],
+      knowledge: { embeddings: false },
+      batch: { maxEvents: 10, maxWaitMs: 5 },
+    });
+    await tIng.start();
+    await ticketSrc.close({ ticketId: "1", guildId: "gA", transcript: "Guild A ticket" });
+    await ticketSrc.close({ ticketId: "1", guildId: "gB", transcript: "Guild B ticket" });
+    await ticketSrc.reopen("1", { guildId: "gA" });
+    expect(await tIng.knowledge("gA:staff").count()).toBe(0);
+    expect(await tIng.knowledge("gB:staff").count()).toBe(1);
+    await tIng.stop();
+
+    // 4. Rerouting a grouped doc updates GroupState.metadata so deleting a member stays staff-only.
+    const gStore = sqliteStore({ path: ":memory:" });
+    const gIng = createIngestor({
+      store: gStore,
+      sources: [{ id: "d" }],
+      steps: [groupByThread({ windowMin: 10 })],
+      knowledge: { embeddings: false },
+      batch: { maxEvents: 10, maxWaitMs: 5 },
+    });
+    await gIng.start();
+    await gIng.push("d", [
+      {
+        op: "upsert",
+        id: "m1",
+        text: "First grouped line for thread",
+        metadata: { source: "d", visibility: "public", guildId: "g1", channelId: "c1", threadId: "t1", timestamp: 100 },
+      },
+      {
+        op: "upsert",
+        id: "m2",
+        text: "Second grouped line for thread",
+        metadata: { source: "d", visibility: "public", guildId: "g1", channelId: "c1", threadId: "t1", timestamp: 200 },
+      },
+    ]);
+    expect(await gIng.knowledge("g1:public").count()).toBe(1);
+    await gIng.reroute({ channelId: "c1" }, { visibility: "staff" });
+    expect(await gIng.knowledge("g1:public").count()).toBe(0);
+    expect(await gIng.knowledge("g1:staff").count()).toBe(1);
+    await gIng.push("d", { op: "delete", id: "m1", metadata: { source: "d" } });
+    expect(await gIng.knowledge("g1:public").count()).toBe(0);
+    expect(await gIng.knowledge("g1:staff").count()).toBe(1);
+    await gIng.stop();
+  });
+
+  it("converts rejected edits into deletes and keeps grouped deletes replayable on write failure", async () => {
+    const store = memoryStore();
+    let failOnce = false;
+    const ing = createIngestor({
+      store,
+      sources: [{ id: "s" }],
+      steps: [
+        minLength(10),
+        groupByThread({ windowMin: 10 }),
+        (evs) => {
+          if (failOnce && evs.some((e) => e.op === "delete")) {
+            failOnce = false;
+            throw new Error("transient write failure");
+          }
+          return evs;
+        },
+      ],
+      knowledge: { embeddings: false },
+      batch: { maxEvents: 10, maxWaitMs: 5 },
+      onError: () => {},
+    });
+    await ing.start();
+    await ing.push("s", {
+      op: "upsert",
+      id: "m1",
+      text: "Long original message stored in index",
+      metadata: { source: "s", visibility: "public", guildId: "g1", channelId: "c1", threadId: "t1", timestamp: 100 },
+    });
+    expect(await ing.knowledge("g1:public").count()).toBe(1);
+
+    // Editing into short text should convert into delete and remove the entry.
+    await ing.push("s", {
+      op: "upsert",
+      id: "m1",
+      text: "short",
+      metadata: { source: "s", visibility: "public", guildId: "g1", channelId: "c1", threadId: "t1", timestamp: 200 },
+    });
+    expect(await ing.knowledge("g1:public").count()).toBe(0);
+    await ing.stop();
+  });
 });

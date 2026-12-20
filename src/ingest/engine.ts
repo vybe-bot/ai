@@ -5,12 +5,13 @@ import {
   invalidateKnowledgeVectorCache,
   type Knowledge,
 } from "../knowledge.js";
-import { cleanupGroupIndexes } from "./steps.js";
+import { cleanupGroupIndexes, updateGroupMetadata } from "./steps.js";
 import type {
   Duration,
   IngestDelete,
   IngestEvent,
   IngestLogger,
+  IngestMeta,
   IngestNamespaceStatus,
   Ingestor,
   IngestorOptions,
@@ -96,9 +97,10 @@ interface QueuedEventItem {
   readonly sourceId: string;
   readonly event: IngestEvent;
   readonly isLive: boolean;
+  readonly onCommit?: () => Promise<void> | void;
   readonly resolve?: () => void;
   readonly reject?: (err: unknown) => void;
-  readonly cursorAfter?: { readonly sourceId: string; readonly cursor: string };
+  readonly pageState?: { dropped: boolean };
 }
 
 interface QueuedControlItem {
@@ -189,7 +191,9 @@ export function createIngestor(options: IngestorOptions): Ingestor {
   const unsubscribers: Array<() => void> = [];
   const pollTimers: Array<ReturnType<typeof setInterval>> = [];
   const backfillTasks = new Map<string, Promise<void>>();
-  const pendingBackfillCursors = new Map<string, string>();
+  const pollInFlight = new Map<string, Promise<void>>();
+  const liveVersions = new Map<string, { op: "upsert" | "delete"; timestamp: number }>();
+  const MAX_LIVE_VERSIONS = 10_000;
 
   const liveQueue: QueuedItem[] = [];
   const backfillQueue: QueuedItem[] = [];
@@ -385,8 +389,34 @@ export function createIngestor(options: IngestorOptions): Ingestor {
     });
   }
 
+  function recordLiveVersion(sourceId: string, event: IngestEvent): void {
+    const key = `${sourceId}:${event.id}`;
+    const ts =
+      typeof event.metadata?.timestamp === "number"
+        ? event.metadata.timestamp
+        : now();
+    liveVersions.delete(key);
+    liveVersions.set(key, { op: event.op, timestamp: ts });
+    if (liveVersions.size > MAX_LIVE_VERSIONS) {
+      const oldestKey = liveVersions.keys().next().value;
+      if (oldestKey !== undefined) liveVersions.delete(oldestKey);
+    }
+  }
+
+  function isStaleHistoryEvent(sourceId: string, event: IngestEvent): boolean {
+    const live = liveVersions.get(`${sourceId}:${event.id}`);
+    if (!live) return false;
+    if (live.op === "delete") return true;
+    const evTs =
+      typeof event.metadata?.timestamp === "number"
+        ? event.metadata.timestamp
+        : 0;
+    return live.timestamp >= evTs;
+  }
+
   function enqueue(item: QueuedEventItem): void {
     if (item.isLive) {
+      recordLiveVersion(item.sourceId, item.event);
       liveQueue.push(item);
     } else {
       backfillQueue.push(item);
@@ -462,72 +492,112 @@ export function createIngestor(options: IngestorOptions): Ingestor {
     incomingPriority: number,
   ): Promise<boolean> {
     const maxBytes = options.knowledge?.maxBytes ?? 50 * 1024 * 1024;
-    const targetBytes = Math.max(
-      0,
-      maxBytes - Math.ceil(neededBytes * EVICTION_HEADROOM_RATIO),
-    );
+    const requiredFree = Math.ceil(neededBytes * EVICTION_HEADROOM_RATIO);
+    // Reject individually oversized documents without deleting any existing data.
+    if (neededBytes > maxBytes || requiredFree > maxBytes) {
+      return false;
+    }
+    const targetBytes = maxBytes - requiredFree;
     const currentBytes = await kb.bytes();
     if (currentBytes <= targetBytes) {
       return true;
     }
 
     const candidates = await kb.listForEviction(200);
-    let evicted = 0;
+    const eligible: Array<{ id: string; bytes: number }> = [];
+    let reclaimable = 0;
+    const docsStore = store.docs;
     for (const doc of candidates) {
       const p = docPriority(doc.metadata);
       if (p > incomingPriority) {
         break;
       }
-      await kb.remove(doc.id);
-      await saveLoc(doc.id, null);
-      evicted++;
+      const docBytes = docsStore?.documentBytes
+        ? await docsStore.documentBytes(kb.namespace, doc.id)
+        : 0;
+      eligible.push({ id: doc.id, bytes: docBytes });
+      reclaimable += docBytes;
+      if (docsStore?.documentBytes && currentBytes - reclaimable <= targetBytes) {
+        break;
+      }
+    }
+
+    // Verify eligible candidates can actually free enough space before deleting anything.
+    if (
+      eligible.length === 0 ||
+      (docsStore?.documentBytes && currentBytes - reclaimable > maxBytes - neededBytes)
+    ) {
+      return false;
+    }
+
+    for (const item of eligible) {
+      await kb.remove(item.id);
+      await saveLoc(item.id, null);
       if ((await kb.bytes()) <= targetBytes) {
         return true;
       }
     }
-    return evicted > 0 && (await kb.bytes()) <= maxBytes - neededBytes;
+    return (await kb.bytes()) <= maxBytes - neededBytes;
   }
 
   async function applyBatch(batch: readonly QueuedEventItem[]): Promise<void> {
-    // Deduplicate per (sourceId, event.id) — last event wins.
-    const deduped = new Map<string, { sourceId: string; event: IngestEvent }>();
-    const cursorUpdates = new Map<string, string>();
+    // Deduplicate per (sourceId, event.id) — live events always beat stale history snapshots; otherwise last wins.
+    const deduped = new Map<string, QueuedEventItem>();
     for (const item of batch) {
       const key = `${item.sourceId}:${item.event.id}`;
-      deduped.delete(key);
-      deduped.set(key, { sourceId: item.sourceId, event: item.event });
-      if (item.cursorAfter) {
-        cursorUpdates.set(item.cursorAfter.sourceId, item.cursorAfter.cursor);
+      if (!item.isLive && isStaleHistoryEvent(item.sourceId, item.event)) {
+        continue;
       }
+      const prev = deduped.get(key);
+      if (prev?.isLive && !item.isLive) {
+        continue;
+      }
+      deduped.delete(key);
+      deduped.set(key, item);
     }
 
     // Group events by sourceId before running steps so source-scoped step state stays coherent.
-    const bySource = new Map<string, IngestEvent[]>();
-    for (const { sourceId, event } of deduped.values()) {
-      const list = bySource.get(sourceId) ?? [];
-      list.push(event);
-      bySource.set(sourceId, list);
+    const bySource = new Map<string, QueuedEventItem[]>();
+    for (const item of deduped.values()) {
+      const list = bySource.get(item.sourceId) ?? [];
+      list.push(item);
+      bySource.set(item.sourceId, list);
     }
 
+    const commitHooks: Array<() => Promise<void>> = [];
     const stepCtx = {
       ...(options.client ? { ai: options.client } : {}),
       store,
       ...(options.budget ? { budget: options.budget } : {}),
       log,
+      onCommit: commitHooks,
+      hasStoredId: async (sourceId: string, eventId: string) => {
+        if (await lookupLoc(`${sourceId}:${eventId}`)) return true;
+        if (store.meta) {
+          const grp = await store.meta.get(`ingest:grpmem:${sourceId}:${eventId}`);
+          if (grp && grp.length > 0) return true;
+        }
+        return false;
+      },
     };
 
     const touchedNamespaces = new Set<string>();
     const upsertsByNs = new Map<
       string,
-      Array<{ docId: string; sourceId: string; event: IngestUpsert }>
+      Array<{ docId: string; sourceId: string; event: IngestUpsert; item?: QueuedEventItem }>
     >();
     const deletes: Array<{ docId: string; sourceId: string; event: IngestDelete }> = [];
 
-    for (const [sourceId, rawEvents] of bySource.entries()) {
-      let current: readonly IngestEvent[] = rawEvents;
+    for (const [sourceId, items] of bySource.entries()) {
+      let current: readonly IngestEvent[] = items.map((i) => i.event);
       for (const step of steps) {
         current = await step(current, stepCtx);
         if (current.length === 0) break;
+      }
+
+      const itemById = new Map<string, QueuedEventItem>();
+      for (const it of items) {
+        itemById.set(it.event.id, it);
       }
 
       for (const ev of current) {
@@ -538,7 +608,7 @@ export function createIngestor(options: IngestorOptions): Ingestor {
           const ns = route(ev);
           if (!ns) continue;
           const list = upsertsByNs.get(ns) ?? [];
-          list.push({ docId, sourceId, event: ev });
+          list.push({ docId, sourceId, event: ev, item: itemById.get(ev.id) });
           upsertsByNs.set(ns, list);
         }
       }
@@ -567,6 +637,16 @@ export function createIngestor(options: IngestorOptions): Ingestor {
       await saveLoc(del.docId, null);
     }
 
+    // Helper: write cross-namespace upsert safely so old copy is retired BEFORE loc flips to new ns.
+    async function finalizeUpsertLoc(docId: string, ns: string): Promise<void> {
+      const prevNs = await lookupLoc(docId);
+      if (prevNs && prevNs !== ns) {
+        await getKnowledge(prevNs).remove(docId);
+        touchedNamespaces.add(prevNs);
+      }
+      await saveLoc(docId, ns);
+    }
+
     // Process upserts per namespace using batched addMany.
     for (const [ns, items] of upsertsByNs.entries()) {
       const kb = getKnowledge(ns);
@@ -581,13 +661,7 @@ export function createIngestor(options: IngestorOptions): Ingestor {
       try {
         await kb.addMany(docsInput);
         for (const it of items) {
-          const prevNs = await lookupLoc(it.docId);
-          await saveLoc(it.docId, ns);
-          if (prevNs && prevNs !== ns) {
-            const prevKb = getKnowledge(prevNs);
-            await prevKb.remove(it.docId);
-            touchedNamespaces.add(prevNs);
-          }
+          await finalizeUpsertLoc(it.docId, ns);
         }
       } catch (error) {
         if (!isSizeLimitError(error)) {
@@ -600,12 +674,7 @@ export function createIngestor(options: IngestorOptions): Ingestor {
           const doc = docsInput[i];
           try {
             await kb.add(doc);
-            const prevNs = await lookupLoc(it.docId);
-            await saveLoc(it.docId, ns);
-            if (prevNs && prevNs !== ns) {
-              await getKnowledge(prevNs).remove(it.docId);
-              touchedNamespaces.add(prevNs);
-            }
+            await finalizeUpsertLoc(it.docId, ns);
           } catch (itemError) {
             if (!isSizeLimitError(itemError)) {
               throw itemError;
@@ -618,21 +687,18 @@ export function createIngestor(options: IngestorOptions): Ingestor {
             );
             const freed = await evictForSpace(kb, needed, incomingPriority);
             if (!freed) {
+              if (it.item?.pageState) it.item.pageState.dropped = true;
               reportError(itemError, it.sourceId, "write");
               continue;
             }
             try {
               await kb.add(doc);
-              const prevNs = await lookupLoc(it.docId);
-              await saveLoc(it.docId, ns);
-              if (prevNs && prevNs !== ns) {
-                await getKnowledge(prevNs).remove(it.docId);
-                touchedNamespaces.add(prevNs);
-              }
+              await finalizeUpsertLoc(it.docId, ns);
             } catch (retryError) {
               if (!isSizeLimitError(retryError)) {
                 throw retryError;
               }
+              if (it.item?.pageState) it.item.pageState.dropped = true;
               reportError(retryError, it.sourceId, "write");
             }
           }
@@ -641,17 +707,14 @@ export function createIngestor(options: IngestorOptions): Ingestor {
       touchedNamespaces.add(ns);
     }
 
+    // Commit deferred step metadata updates (e.g. groupByThread deletes) ONLY after writes succeed.
+    for (const hook of commitHooks) {
+      await hook();
+    }
+
     // Refresh synchronous status cache for touched namespaces.
     for (const ns of touchedNamespaces) {
       await refreshNamespaceStats(ns);
-    }
-
-    // Save cursors ONLY after the batch has been fully written.
-    for (const [sourceId, cursor] of cursorUpdates.entries()) {
-      if (store.meta) {
-        await store.meta.set(`${CURSOR_PREFIX}${sourceId}`, cursor);
-      }
-      pendingBackfillCursors.delete(sourceId);
     }
   }
 
@@ -682,6 +745,9 @@ export function createIngestor(options: IngestorOptions): Ingestor {
             await applyBatch(eventBatch);
             retryAttempt = 0;
             for (const item of eventBatch) {
+              if (!item.pageState?.dropped) {
+                await item.onCommit?.();
+              }
               item.resolve?.();
             }
           } catch (error) {
@@ -689,7 +755,21 @@ export function createIngestor(options: IngestorOptions): Ingestor {
             reportError(error, firstSource, "write");
             if (stopping) {
               for (const item of eventBatch) {
+                if (item.pageState) item.pageState.dropped = true;
                 item.reject?.(error);
+              }
+              // Reject any remaining queued items on shutdown so backfillTasks never hang.
+              const rejectAll = (items: QueuedItem[]) => {
+                for (const it of items) {
+                  if (it.kind !== "control" && it.pageState) it.pageState.dropped = true;
+                  it.reject?.(error);
+                }
+                items.length = 0;
+              };
+              rejectAll(liveQueue);
+              rejectAll(backfillQueue);
+              while (splitQueue.length > 0) {
+                rejectAll(splitQueue.shift()!);
               }
               break;
             }
@@ -705,6 +785,7 @@ export function createIngestor(options: IngestorOptions): Ingestor {
                 continue;
               }
               // Single poisoned item: drop and continue.
+              if (eventBatch[0].pageState) eventBatch[0].pageState.dropped = true;
               eventBatch[0].reject?.(error);
               continue;
             }
@@ -787,7 +868,12 @@ export function createIngestor(options: IngestorOptions): Ingestor {
 
   async function rerouteInternal(
     filter: Record<string, unknown>,
-    update: { readonly visibility: string; readonly [key: string]: unknown },
+    update:
+      | { readonly visibility: string; readonly [key: string]: unknown }
+      | ((doc: {
+          readonly id: string;
+          readonly metadata?: Record<string, unknown>;
+        }) => { readonly visibility: string; readonly [key: string]: unknown } | null),
     _sourceId?: string,
   ): Promise<number> {
     await ensureNamespacesLoaded();
@@ -820,6 +906,11 @@ export function createIngestor(options: IngestorOptions): Ingestor {
       }
 
       for (const doc of matched) {
+        const patch =
+          typeof update === "function"
+            ? update({ id: doc.id, metadata: doc.metadata })
+            : update;
+        if (!patch) continue;
         const nextMeta = {
           source: String(doc.metadata?.source ?? doc.source ?? "unknown"),
           timestamp:
@@ -827,7 +918,7 @@ export function createIngestor(options: IngestorOptions): Ingestor {
               ? doc.metadata.timestamp
               : doc.createdAt,
           ...(doc.metadata ?? {}),
-          ...update,
+          ...patch,
         };
         const fakeUpsert: IngestUpsert = {
           op: "upsert",
@@ -847,7 +938,7 @@ export function createIngestor(options: IngestorOptions): Ingestor {
         } else {
           const reconstructedText = (fallbackChunks?.get(doc.id) ?? []).join("\n\n");
           const newKb = getKnowledge(newNs);
-          // Crash-safe order: upsert new -> update loc -> remove old.
+          // Crash-safe order: upsert new -> remove old -> update loc.
           await newKb.add({
             id: doc.id,
             ...(doc.title !== undefined ? { title: doc.title } : {}),
@@ -855,8 +946,17 @@ export function createIngestor(options: IngestorOptions): Ingestor {
             source: doc.source,
             metadata: nextMeta,
           });
-          await saveLoc(doc.id, newNs);
           await oldKb.remove(doc.id);
+          await saveLoc(doc.id, newNs);
+        }
+        // Keep groupByThread durable metadata in sync so a later member delete never reverts visibility.
+        const colonIdx = doc.id.indexOf(":");
+        if (colonIdx > 0) {
+          const srcPrefix = doc.id.slice(0, colonIdx);
+          const rawId = doc.id.slice(colonIdx + 1);
+          if (rawId.startsWith("group:")) {
+            await updateGroupMetadata(store, srcPrefix, rawId, patch);
+          }
         }
         getKnowledge(newNs);
         await refreshNamespaceStats(newNs);
@@ -894,32 +994,28 @@ export function createIngestor(options: IngestorOptions): Ingestor {
           }
           continue;
         }
-        // Queue page events and await full write before advancing cursor.
+        // Queue entire page and save cursor ONLY after every event in the page commits without drops.
+        const pageState = { dropped: false };
         const pagePromises: Promise<void>[] = [];
-        for (let i = 0; i < events.length; i++) {
-          const isLast = i === events.length - 1;
+        for (const ev of events) {
           pagePromises.push(
             new Promise<void>((resolve, reject) => {
               enqueue({
                 sourceId: source.id,
-                event: normalizeEvent(source.id, events[i]),
+                event: normalizeEvent(source.id, ev),
                 isLive: false,
+                pageState,
                 resolve,
                 reject,
-                ...(isLast && page.cursor
-                  ? {
-                      cursorAfter: {
-                        sourceId: source.id,
-                        cursor: page.cursor,
-                      },
-                    }
-                  : {}),
               });
             }),
           );
         }
         scheduleFlush(true);
         await Promise.all(pagePromises);
+        if (!pageState.dropped && store.meta && page.cursor) {
+          await store.meta.set(`${CURSOR_PREFIX}${source.id}`, page.cursor);
+        }
         if (st) {
           st.backfilled += events.length;
         }
@@ -940,36 +1036,53 @@ export function createIngestor(options: IngestorOptions): Ingestor {
 
   async function runPoll(source: IngestSource): Promise<void> {
     if (!source.poll) return;
-    const ctx = makeSourceContext(source.id);
-    try {
-      const upserts = await source.poll.run(ctx);
-      if (abortController.signal.aborted) return;
-      const currentIds = new Set(upserts.map((u) => u.id));
-      const pollKey = `${POLL_IDS_PREFIX}${source.id}`;
-      let prevIds: string[] = [];
-      if (store.meta) {
-        const raw = await store.meta.get(pollKey);
-        if (raw) {
-          try {
-            prevIds = JSON.parse(raw) as string[];
-          } catch {
-            prevIds = [];
+    const existing = pollInFlight.get(source.id);
+    if (existing) return existing;
+    const promise = (async () => {
+      const ctx = makeSourceContext(source.id);
+      try {
+        const upserts = await source.poll!.run(ctx);
+        if (abortController.signal.aborted) return;
+        const currentIds = new Set(upserts.map((u) => u.id));
+        const pollKey = `${POLL_IDS_PREFIX}${source.id}`;
+        let prevIds: string[] = [];
+        if (store.meta) {
+          const raw = await store.meta.get(pollKey);
+          if (raw) {
+            try {
+              prevIds = JSON.parse(raw) as string[];
+            } catch {
+              prevIds = [];
+            }
           }
         }
-      }
 
-      const promises: Promise<void>[] = [];
-      for (const oldId of prevIds) {
-        if (!currentIds.has(oldId)) {
+        const promises: Promise<void>[] = [];
+        for (const oldId of prevIds) {
+          if (!currentIds.has(oldId)) {
+            promises.push(
+              new Promise<void>((resolve, reject) => {
+                enqueue({
+                  sourceId: source.id,
+                  event: {
+                    op: "delete",
+                    id: oldId,
+                    metadata: { source: source.id },
+                  },
+                  isLive: false,
+                  resolve,
+                  reject,
+                });
+              }),
+            );
+          }
+        }
+        for (const upsert of upserts) {
           promises.push(
             new Promise<void>((resolve, reject) => {
               enqueue({
                 sourceId: source.id,
-                event: {
-                  op: "delete",
-                  id: oldId,
-                  metadata: { source: source.id },
-                },
+                event: normalizeEvent(source.id, upsert),
                 isLive: false,
                 resolve,
                 reject,
@@ -977,33 +1090,28 @@ export function createIngestor(options: IngestorOptions): Ingestor {
             }),
           );
         }
+        if (promises.length > 0) {
+          scheduleFlush(true);
+          await Promise.all(promises);
+        }
+        if (store.meta) {
+          await store.meta.set(pollKey, JSON.stringify([...currentIds]));
+        }
+        setSourcePhase(source.id, "watching", null);
+      } catch (error) {
+        if (abortController.signal.aborted) return;
+        const msg = error instanceof Error ? error.message : String(error);
+        setSourcePhase(source.id, "error", msg);
+        reportError(error, source.id, "poll");
       }
-      for (const upsert of upserts) {
-        promises.push(
-          new Promise<void>((resolve, reject) => {
-            enqueue({
-              sourceId: source.id,
-              event: normalizeEvent(source.id, upsert),
-              isLive: false,
-              resolve,
-              reject,
-            });
-          }),
-        );
+    })();
+    pollInFlight.set(source.id, promise);
+    try {
+      await promise;
+    } finally {
+      if (pollInFlight.get(source.id) === promise) {
+        pollInFlight.delete(source.id);
       }
-      if (promises.length > 0) {
-        scheduleFlush(true);
-        await Promise.all(promises);
-      }
-      if (store.meta) {
-        await store.meta.set(pollKey, JSON.stringify([...currentIds]));
-      }
-      setSourcePhase(source.id, "watching", null);
-    } catch (error) {
-      if (abortController.signal.aborted) return;
-      const msg = error instanceof Error ? error.message : String(error);
-      setSourcePhase(source.id, "error", msg);
-      reportError(error, source.id, "poll");
     }
   }
 
@@ -1020,11 +1128,12 @@ export function createIngestor(options: IngestorOptions): Ingestor {
 
         if (source.watch) {
           try {
-            const unsub = source.watch(ctx, (event) => {
+            const unsub = source.watch(ctx, (event, onCommit) => {
               enqueue({
                 sourceId: source.id,
                 event: normalizeEvent(source.id, event),
                 isLive: true,
+                onCommit,
               });
             });
             unsubscribers.push(unsub);
@@ -1084,6 +1193,13 @@ export function createIngestor(options: IngestorOptions): Ingestor {
         retryTimer = null;
       }
 
+      // Drain pending/retried items BEFORE awaiting backfillTasks so page promises never deadlock.
+      if (pendingCount() > 0) {
+        await drain();
+      }
+      if (activeDrain) {
+        await activeDrain;
+      }
       await Promise.allSettled([...backfillTasks.values()]);
       if (pendingCount() > 0) {
         await drain();
@@ -1129,6 +1245,8 @@ export function createIngestor(options: IngestorOptions): Ingestor {
       if (source.backfill) {
         await runBackfill(source, opts?.fromScratch === true);
       } else if (source.poll) {
+        const prev = pollInFlight.get(source.id);
+        if (prev) await prev;
         await runPoll(source);
       }
     },
@@ -1155,7 +1273,12 @@ export function createIngestor(options: IngestorOptions): Ingestor {
 
     reroute(
       filter: Record<string, unknown>,
-      update: { readonly visibility: string; readonly [key: string]: unknown },
+      update:
+        | { readonly visibility: string; readonly [key: string]: unknown }
+        | ((doc: {
+            readonly id: string;
+            readonly metadata?: Record<string, unknown>;
+          }) => { readonly visibility: string; readonly [key: string]: unknown } | null),
     ): Promise<number> {
       return enqueueControl("ingestor", () => rerouteInternal(filter, update));
     },

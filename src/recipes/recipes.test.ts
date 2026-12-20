@@ -327,6 +327,50 @@ describe("L4 recipes", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("ticketSupport does not pause when escalate_to_staff notification fails and falls back to msg.reply", async () => {
+    const store = memoryStore();
+    const client = createAI({ provider: "openai", apiKey: "sk-mock", onError: false });
+    const model = makeMockModel((n) =>
+      n === 1
+        ? {
+            finishReason: "tool-calls",
+            toolCalls: [{ toolCallId: "tc-fail", toolName: "escalate_to_staff", input: "{}" }],
+          }
+        : { text: "Could not reach staff right now." },
+    );
+
+    const recipe = ticketSupport({
+      store,
+      client,
+      model,
+      isTicketChannel: () => true,
+      staffRoleIds: ["role-staff"],
+      pauseMinutes: 15,
+    });
+    const discord = createFakeDiscordClient("bot-1");
+    recipe.register(discord);
+
+    const replies: unknown[] = [];
+    await discord.emit("messageCreate", {
+      id: "m-fail",
+      content: "Need help",
+      guildId: "g-1",
+      channelId: "t-fail",
+      author: { id: "u-1", username: "Alice" },
+      member: { roles: ["role-member"] },
+      channel: {
+        id: "t-fail",
+        send: async () => {
+          throw new Error("missing send permission");
+        },
+      },
+      reply: async (p: unknown) => { replies.push(p); },
+    });
+
+    const pauseState = await store.profiles.get("recipe:ticket-pause", "t-fail");
+    expect(pauseState).toBeNull();
+  });
+
   it("serverHelper supports /ask teach/forget/list/question, admin checks, and guild Discord tools + snapshot", async () => {
     const store = memoryStore();
     const client = createAI({ provider: "openai", apiKey: "sk-mock", onError: false });

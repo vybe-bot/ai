@@ -23,7 +23,7 @@ Auto-replies in private support ticket channels, pauses for `pauseMinutes` in `"
 | `isTicketChannel` | `(msg) => boolean \| Promise<boolean>` | required | Match ticket channels (e.g. `parentId` or `"ticket-"` prefix) |
 | `staffRoleIds` | `readonly string[]` | required | Role IDs that pause the bot and get pinged on escalation |
 | `pauseMinutes` | `number` | `15` | Minutes the AI stays quiet after staff speak or escalation (`0` disables) |
-| `knowledge` | `Knowledge \| Ingestor` | `undefined` | Search `<guild>:public` (staff also search `<guild>:staff`) |
+| `knowledge` | `Knowledge \| Ingestor` | `undefined` | Only an `Ingestor` splits `<guild>:public` vs `<guild>:staff` for non-staff vs staff requests; a plain `Knowledge` instance is searched directly even for non-staff requests. Staff messages pause the recipe instead of triggering search (pausing is not an access control). |
 | `onClose` | `(ticket) => Promise<void> \| void` | `undefined` | Hook called by `recipe.closeTicket(ticket)` (pair with `ticketSource.close`) |
 | `escalateTool` | `boolean` | `true` | Exposes `escalate_to_staff` tool so the model can ping staff and pause |
 | `store` | `AIStore` | `memoryStore()` | Persist pause timers and ticket thread history |

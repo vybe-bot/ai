@@ -36,7 +36,7 @@ Never hand-write backfill loops, cursor persistence, delete sync, eviction, or s
 ```ts
 // @check
 import { Client, Events, GatewayIntentBits } from "discord.js";
-import { sqliteStore } from "@vybebot/ai";
+import { ai, sqliteStore } from "@vybebot/ai";
 import { discordChannels } from "@vybebot/ai/discord";
 import {
   createIngestor,
@@ -52,7 +52,8 @@ import {
 } from "@vybebot/ai/ingest";
 import { ticketSupport } from "@vybebot/ai/recipes";
 
-const store = sqliteStore({ path: ":memory:" });
+const GUILD_ID = "YOUR_GUILD_ID";
+const store = sqliteStore();
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
@@ -82,6 +83,7 @@ const changelog: IngestSource = {
         metadata: {
           source: "github:releases",
           visibility: "public",
+          guildId: GUILD_ID,
           timestamp: Date.parse(r.published_at),
           url: r.html_url,
         },
@@ -90,22 +92,23 @@ const changelog: IngestSource = {
   },
 };
 
-const ticketSource = tickets({ priority: 5 });
+const ticketSource = tickets({ visibility: "staff", priority: 5 });
 
 export const ingestor = createIngestor({
   store,
+  client: ai,
   sources: [
     discordChannels(client, { channels: ["announcements", "faq", "rules"], priority: 10 }),
     discordChannels(client, { channels: ["general", "help"], priority: -5, backfill: { maxAgeDays: 90 } }),
     ticketSource,
-    webPage("https://example.com/faq", { every: "1d", priority: 10 }),
+    webPage("https://example.com/faq", { every: "1d", guildId: GUILD_ID, priority: 10 }),
     changelog,
   ],
   steps: [
     dropBots(),
     minLength(20),
-    groupByThread({ windowMin: 10 }),
     redactPII(),
+    groupByThread({ windowMin: 10 }),
     tag((e) => (e.text.includes("billing") ? { topic: "billing" } : undefined)),
     summarizeTickets(),
   ],

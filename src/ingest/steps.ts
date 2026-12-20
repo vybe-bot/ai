@@ -63,20 +63,61 @@ export function dropBots(options: DropBotsOptions = {}): IngestStep {
     });
 }
 
+async function hasExistingEntry(
+  ctx: { readonly store: AIStore; readonly hasStoredId?: (s: string, id: string) => Promise<boolean> },
+  event: IngestUpsert,
+): Promise<boolean> {
+  const sourceId = event.metadata.source;
+  if (ctx.hasStoredId) {
+    return ctx.hasStoredId(sourceId, event.id);
+  }
+  const meta = ctx.store.meta;
+  if (!meta) return false;
+  const loc = await meta.get(`ingest:loc:${sourceId}:${event.id}`);
+  if (loc && loc.length > 0) return true;
+  const grp = await meta.get(`${GROUP_MEMBER_PREFIX}${sourceId}:${event.id}`);
+  return Boolean(grp && grp.length > 0);
+}
+
+async function filterOrDelete(
+  events: readonly IngestEvent[],
+  ctx: { readonly store: AIStore; readonly hasStoredId?: (s: string, id: string) => Promise<boolean> },
+  keep: (event: IngestUpsert) => boolean,
+): Promise<IngestEvent[]> {
+  const out: IngestEvent[] = [];
+  for (const event of events) {
+    if (event.op === "delete") {
+      out.push(event);
+      continue;
+    }
+    if (keep(event)) {
+      out.push(event);
+      continue;
+    }
+    // If an edit changes an already-indexed entry into rejected content, emit a delete so old text is removed.
+    if (await hasExistingEntry(ctx, event)) {
+      out.push({
+        op: "delete",
+        id: event.id,
+        metadata: event.metadata,
+      });
+    }
+  }
+  return out;
+}
+
 export function minLength(n = 20): IngestStep {
   const threshold = Math.max(0, Math.floor(n));
-  return (events) =>
-    events.filter((event) => {
-      if (event.op === "delete") return true;
+  return (events, ctx) =>
+    filterOrDelete(events, ctx, (event) => {
       const cleaned = event.text.replace(MENTION_PATTERN, "").trim();
       return cleaned.length >= threshold;
     });
 }
 
 export function dropCommands(prefixes: readonly string[] = ["/", "!"]): IngestStep {
-  return (events) =>
-    events.filter((event) => {
-      if (event.op === "delete") return true;
+  return (events, ctx) =>
+    filterOrDelete(events, ctx, (event) => {
       const trimmed = event.text.trimStart();
       return !prefixes.some((p) => p.length > 0 && trimmed.startsWith(p));
     });
@@ -101,9 +142,8 @@ export function redactPII(): IngestStep {
 }
 
 export function dropPromptInjection(): IngestStep {
-  return (events) =>
-    events.filter((event) => {
-      if (event.op === "delete") return true;
+  return (events, ctx) =>
+    filterOrDelete(events, ctx, (event) => {
       const reasons = detectPromptInjection(
         `${event.title ?? ""}\n${event.text}`,
       );
@@ -162,6 +202,32 @@ function groupChannelKey(meta: IngestMeta): string {
     return meta.threadId;
   }
   return String(meta.channelId);
+}
+
+export async function updateGroupMetadata(
+  store: AIStore,
+  sourceId: string,
+  groupId: string,
+  patch: Partial<IngestMeta>,
+): Promise<boolean> {
+  if (!store.meta) return false;
+  const grpKey = `${GROUP_KEY_PREFIX}${sourceId}:${groupId}`;
+  const raw = await store.meta.get(grpKey);
+  if (!raw) return false;
+  try {
+    const state = JSON.parse(raw) as GroupState;
+    const nextState: GroupState = {
+      ...state,
+      metadata: {
+        ...state.metadata,
+        ...patch,
+      },
+    };
+    await store.meta.set(grpKey, JSON.stringify(nextState));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function cleanupGroupIndexes(
@@ -254,10 +320,68 @@ export function groupByThread(options: GroupByThreadOptions = {}): IngestStep {
 
     const out: IngestEvent[] = [];
     const touchedGroups = new Map<string, IngestEvent>();
+    const pendingGroupCache = new Map<string, GroupState | null>();
+    const pendingCommits: Array<() => Promise<void>> = [];
+
+    const runOrDefer = async (fn: () => Promise<void>) => {
+      if (ctx.onCommit) {
+        pendingCommits.push(fn);
+      } else {
+        await fn();
+      }
+    };
+
+    const readGroup = async (sourceId: string, groupId: string): Promise<GroupState | null> => {
+      const grpKey = `${GROUP_KEY_PREFIX}${sourceId}:${groupId}`;
+      if (pendingGroupCache.has(grpKey)) {
+        return pendingGroupCache.get(grpKey)!;
+      }
+      const raw = await metaStore.get(grpKey);
+      if (!raw) return null;
+      try {
+        const parsed = JSON.parse(raw) as GroupState;
+        pendingGroupCache.set(grpKey, parsed);
+        return parsed;
+      } catch {
+        return null;
+      }
+    };
+
+    const writeGroup = async (sourceId: string, groupId: string, state: GroupState | null) => {
+      const grpKey = `${GROUP_KEY_PREFIX}${sourceId}:${groupId}`;
+      pendingGroupCache.set(grpKey, state);
+      await runOrDefer(async () => {
+        if (state === null) {
+          await deleteMetaKey(metaStore, grpKey);
+        } else {
+          await metaStore.set(grpKey, JSON.stringify(state));
+        }
+      });
+    };
 
     const recordOutput = (ev: IngestEvent) => {
       const key = `${ev.op === "upsert" ? ev.metadata.source : (ev.metadata?.source ?? "")}:${ev.id}`;
       touchedGroups.set(key, ev);
+    };
+
+    const pendingMemberMap = new Map<string, string | null>();
+    const pendingLastMap = new Map<string, string | null>();
+
+    const readMember = async (key: string) =>
+      pendingMemberMap.has(key) ? pendingMemberMap.get(key)! : metaStore.get(key);
+    const writeMember = async (key: string, val: string | null) => {
+      pendingMemberMap.set(key, val);
+      await runOrDefer(() =>
+        val === null ? deleteMetaKey(metaStore, key) : metaStore.set(key, val),
+      );
+    };
+    const readLast = async (key: string) =>
+      pendingLastMap.has(key) ? pendingLastMap.get(key)! : metaStore.get(key);
+    const writeLast = async (key: string, val: string | null) => {
+      pendingLastMap.set(key, val);
+      await runOrDefer(() =>
+        val === null ? deleteMetaKey(metaStore, key) : metaStore.set(key, val),
+      );
     };
 
     for (const event of events) {
@@ -265,41 +389,29 @@ export function groupByThread(options: GroupByThreadOptions = {}): IngestStep {
 
       if (event.op === "delete") {
         const memberKey = `${GROUP_MEMBER_PREFIX}${sourceId}:${event.id}`;
-        const groupId = await metaStore.get(memberKey);
+        const groupId = await readMember(memberKey);
         if (!groupId) {
           out.push(event);
           continue;
         }
-        const grpKey = `${GROUP_KEY_PREFIX}${sourceId}:${groupId}`;
-        const raw = await metaStore.get(grpKey);
-        await deleteMetaKey(metaStore, memberKey);
-        if (!raw) {
-          out.push(event);
-          continue;
-        }
-        let state: GroupState;
-        try {
-          state = JSON.parse(raw) as GroupState;
-        } catch {
+        const state = await readGroup(sourceId, groupId);
+        await writeMember(memberKey, null);
+        if (!state) {
           out.push(event);
           continue;
         }
         const remaining = state.members.filter((m) => m.id !== event.id);
         if (remaining.length === 0) {
-          await deleteMetaKey(metaStore, grpKey);
+          await writeGroup(sourceId, groupId, null);
           const chanKey = groupChannelKey(state.metadata);
-          await untrackGroupInChannel(metaStore, sourceId, chanKey, groupId);
+          await runOrDefer(() => untrackGroupInChannel(metaStore, sourceId, chanKey, groupId));
           if (typeof state.metadata.parentChannelId === "string") {
-            await untrackGroupInChannel(
-              metaStore,
-              sourceId,
-              state.metadata.parentChannelId,
-              groupId,
-            );
+            const parentId = state.metadata.parentChannelId;
+            await runOrDefer(() => untrackGroupInChannel(metaStore, sourceId, parentId, groupId));
           }
           const lastKey = `${GROUP_LAST_PREFIX}${sourceId}:${groupScopeKey(state.metadata)}`;
-          if ((await metaStore.get(lastKey)) === groupId) {
-            await deleteMetaKey(metaStore, lastKey);
+          if ((await readLast(lastKey)) === groupId) {
+            await writeLast(lastKey, null);
           }
           const del: IngestDelete = {
             op: "delete",
@@ -316,7 +428,7 @@ export function groupByThread(options: GroupByThreadOptions = {}): IngestStep {
               0,
             ),
           };
-          await metaStore.set(grpKey, JSON.stringify(nextState));
+          await writeGroup(sourceId, groupId, nextState);
           recordOutput({
             op: "upsert",
             id: groupId,
@@ -337,7 +449,7 @@ export function groupByThread(options: GroupByThreadOptions = {}): IngestStep {
       }
 
       const memberKey = `${GROUP_MEMBER_PREFIX}${sourceId}:${event.id}`;
-      const existingGroupId = await metaStore.get(memberKey);
+      const existingGroupId = await readMember(memberKey);
       const authorName =
         typeof event.metadata.authorName === "string"
           ? event.metadata.authorName
@@ -350,10 +462,8 @@ export function groupByThread(options: GroupByThreadOptions = {}): IngestStep {
       };
 
       if (existingGroupId) {
-        const grpKey = `${GROUP_KEY_PREFIX}${sourceId}:${existingGroupId}`;
-        const raw = await metaStore.get(grpKey);
-        if (raw) {
-          const state = JSON.parse(raw) as GroupState;
+        const state = await readGroup(sourceId, existingGroupId);
+        if (state) {
           const idx = state.members.findIndex((m) => m.id === event.id);
           const nextMembers =
             idx >= 0
@@ -376,7 +486,7 @@ export function groupByThread(options: GroupByThreadOptions = {}): IngestStep {
               0,
             ),
           };
-          await metaStore.set(grpKey, JSON.stringify(nextState));
+          await writeGroup(sourceId, existingGroupId, nextState);
           recordOutput({
             op: "upsert",
             id: existingGroupId,
@@ -397,14 +507,12 @@ export function groupByThread(options: GroupByThreadOptions = {}): IngestStep {
       const isThread =
         typeof event.metadata.threadId === "string" &&
         event.metadata.threadId.length > 0;
-      const lastGroupId = await metaStore.get(lastKey);
+      const lastGroupId = await readLast(lastKey);
 
       let joinedGroup = false;
       if (lastGroupId) {
-        const grpKey = `${GROUP_KEY_PREFIX}${sourceId}:${lastGroupId}`;
-        const raw = await metaStore.get(grpKey);
-        if (raw) {
-          const state = JSON.parse(raw) as GroupState;
+        const state = await readGroup(sourceId, lastGroupId);
+        if (state) {
           const withinWindow =
             isThread ||
             Math.abs(event.metadata.timestamp - state.lastTimestamp) <= windowMs;
@@ -428,8 +536,8 @@ export function groupByThread(options: GroupByThreadOptions = {}): IngestStep {
               },
               lastTimestamp: nextLast,
             };
-            await metaStore.set(grpKey, JSON.stringify(nextState));
-            await metaStore.set(memberKey, lastGroupId);
+            await writeGroup(sourceId, lastGroupId, nextState);
+            await writeMember(memberKey, lastGroupId);
             recordOutput({
               op: "upsert",
               id: lastGroupId,
@@ -454,23 +562,16 @@ export function groupByThread(options: GroupByThreadOptions = {}): IngestStep {
           members: [member],
           lastTimestamp: event.metadata.timestamp,
         };
-        await metaStore.set(
-          `${GROUP_KEY_PREFIX}${sourceId}:${newGroupId}`,
-          JSON.stringify(newState),
-        );
-        await metaStore.set(memberKey, newGroupId);
-        await metaStore.set(lastKey, newGroupId);
-        await trackGroupInChannel(metaStore, sourceId, chanKey, newGroupId);
+        await writeGroup(sourceId, newGroupId, newState);
+        await writeMember(memberKey, newGroupId);
+        await writeLast(lastKey, newGroupId);
+        await runOrDefer(() => trackGroupInChannel(metaStore, sourceId, chanKey, newGroupId));
         if (
           typeof event.metadata.parentChannelId === "string" &&
           event.metadata.parentChannelId !== chanKey
         ) {
-          await trackGroupInChannel(
-            metaStore,
-            sourceId,
-            event.metadata.parentChannelId,
-            newGroupId,
-          );
+          const parentId = event.metadata.parentChannelId;
+          await runOrDefer(() => trackGroupInChannel(metaStore, sourceId, parentId, newGroupId));
         }
         recordOutput({
           op: "upsert",
@@ -480,6 +581,14 @@ export function groupByThread(options: GroupByThreadOptions = {}): IngestStep {
           metadata: newState.metadata,
         });
       }
+    }
+
+    if (ctx.onCommit && pendingCommits.length > 0) {
+      ctx.onCommit.push(async () => {
+        for (const fn of pendingCommits) {
+          await fn();
+        }
+      });
     }
 
     return [...out, ...touchedGroups.values()];

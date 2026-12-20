@@ -53,15 +53,28 @@ export function tickets(options: TicketsSourceOptions = {}): TicketsSource {
   const defaultVisibility = options.visibility ?? "public";
   const defaultPriority = options.priority ?? 5;
 
-  let emitFn: ((event: IngestEvent) => void) | null = null;
-  const buffered: IngestEvent[] = [];
+  let emitFn:
+    | ((event: IngestEvent, onCommit?: () => Promise<void> | void) => void)
+    | null = null;
+  const buffered: Array<{
+    event: IngestEvent;
+    resolve: () => void;
+    reject: (err: unknown) => void;
+  }> = [];
 
-  function dispatch(event: IngestEvent): void {
+  function dispatchDurable(event: IngestEvent): Promise<void> {
     if (emitFn) {
-      emitFn(event);
-    } else {
-      buffered.push(event);
+      return new Promise<void>((resolve) => {
+        emitFn!(event, () => resolve());
+      });
     }
+    return new Promise<void>((resolve, reject) => {
+      buffered.push({ event, resolve, reject });
+    });
+  }
+
+  function scopedTicketId(ticketId: string, guildId?: string): string {
+    return guildId ? `${guildId}:${ticketId}` : ticketId;
   }
 
   return {
@@ -69,7 +82,8 @@ export function tickets(options: TicketsSourceOptions = {}): TicketsSource {
     watch(_ctx, emit) {
       emitFn = emit;
       while (buffered.length > 0) {
-        emit(buffered.shift()!);
+        const item = buffered.shift()!;
+        emit(item.event, () => item.resolve());
       }
       return () => {
         if (emitFn === emit) {
@@ -82,12 +96,13 @@ export function tickets(options: TicketsSourceOptions = {}): TicketsSource {
       if (!text) return;
       const upsert: IngestUpsert = {
         op: "upsert",
-        id: ticket.ticketId,
+        id: scopedTicketId(ticket.ticketId, ticket.guildId),
         ...(ticket.title ? { title: ticket.title } : {}),
         text,
         metadata: {
           ...(ticket.metadata ?? {}),
           source: "ticket",
+          ticketId: ticket.ticketId,
           visibility: ticket.visibility ?? defaultVisibility,
           priority: ticket.priority ?? defaultPriority,
           timestamp: ticket.timestamp ?? Date.now(),
@@ -96,12 +111,12 @@ export function tickets(options: TicketsSourceOptions = {}): TicketsSource {
           ...(ticket.url ? { url: ticket.url } : {}),
         },
       };
-      dispatch(upsert);
+      await dispatchDurable(upsert);
     },
     async reopen(ticketId: string, opts?: { readonly guildId?: string }): Promise<void> {
-      dispatch({
+      await dispatchDurable({
         op: "delete",
-        id: ticketId,
+        id: scopedTicketId(ticketId, opts?.guildId),
         metadata: {
           source: "ticket",
           visibility: defaultVisibility,
@@ -150,40 +165,88 @@ function stripTags(html: string): string {
     .trim();
 }
 
+const VOID_TAGS = new Set([
+  "area", "base", "br", "col", "embed", "hr", "img", "input",
+  "link", "meta", "param", "source", "track", "wbr",
+]);
+
+function matchesOpenTag(
+  tagName: string,
+  attrs: string,
+  kind: "id" | "class" | "tag",
+  target: string,
+): boolean {
+  if (kind === "tag") return tagName === target;
+  if (kind === "id") {
+    const m = /\bid\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(attrs);
+    return (m?.[1] ?? m?.[2] ?? m?.[3]) === target;
+  }
+  const m = /\bclass\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(attrs);
+  const val = m?.[1] ?? m?.[2] ?? m?.[3] ?? "";
+  return val.split(/\s+/).includes(target);
+}
+
+function extractElementInnerHtml(
+  html: string,
+  kind: "id" | "class" | "tag",
+  target: string,
+): string | null {
+  const tagRe = /<\/?([a-z][a-z0-9-]*)\b((?:"[^"]*"|'[^']*'|[^'">])*?)(\/?)>/gi;
+  let match: RegExpExecArray | null;
+  let depth = 0;
+  let activeTag: string | null = null;
+  let innerStart = -1;
+
+  while ((match = tagRe.exec(html)) !== null) {
+    const raw = match[0];
+    const isClose = raw.startsWith("</");
+    const tagName = match[1].toLowerCase();
+    const attrs = match[2] ?? "";
+    const selfClosing = match[3] === "/" || VOID_TAGS.has(tagName);
+
+    if (activeTag === null) {
+      if (!isClose && matchesOpenTag(tagName, attrs, kind, target)) {
+        if (selfClosing) return "";
+        activeTag = tagName;
+        depth = 1;
+        innerStart = match.index + raw.length;
+      }
+      continue;
+    }
+
+    if (tagName === activeTag) {
+      if (isClose) {
+        depth--;
+        if (depth === 0) {
+          return html.slice(innerStart, match.index);
+        }
+      } else if (!selfClosing) {
+        depth++;
+      }
+    }
+  }
+  return null;
+}
+
 function extractSelectedHtml(html: string, selector?: string): string {
-  let cleaned = html
+  const cleaned = html
     .replace(/<!--[\s\S]*?-->/g, "")
     .replace(/<(script|style|noscript|svg)[^>]*>[\s\S]*?<\/\1>/gi, "");
 
   if (!selector) {
-    const bodyMatch = cleaned.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
-    return bodyMatch ? bodyMatch[1] : cleaned;
+    return extractElementInnerHtml(cleaned, "tag", "body") ?? cleaned;
   }
 
   const trimmed = selector.trim();
   if (trimmed.startsWith("#")) {
-    const targetId = trimmed.slice(1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const re = new RegExp(
-      `<([a-z][a-z0-9]*)[^>]*\\bid=["']${targetId}["'][^>]*>([\\s\\S]*?)<\\/\\1>`,
-      "i",
-    );
-    const match = cleaned.match(re);
-    return match ? match[2] : cleaned;
+    return extractElementInnerHtml(cleaned, "id", trimmed.slice(1)) ?? cleaned;
   }
   if (trimmed.startsWith(".")) {
-    const targetClass = trimmed.slice(1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const re = new RegExp(
-      `<([a-z][a-z0-9]*)[^>]*\\bclass=["'][^"']*\\b${targetClass}\\b[^"']*["'][^>]*>([\\s\\S]*?)<\\/\\1>`,
-      "i",
-    );
-    const match = cleaned.match(re);
-    return match ? match[2] : cleaned;
+    return extractElementInnerHtml(cleaned, "class", trimmed.slice(1)) ?? cleaned;
   }
-  const tagName = trimmed.replace(/[^a-z0-9]/gi, "");
+  const tagName = trimmed.replace(/[^a-z0-9-]/gi, "").toLowerCase();
   if (tagName) {
-    const re = new RegExp(`<${tagName}[^>]*>([\\s\\S]*?)<\\/${tagName}>`, "i");
-    const match = cleaned.match(re);
-    if (match) return match[1];
+    return extractElementInnerHtml(cleaned, "tag", tagName) ?? cleaned;
   }
   return cleaned;
 }
@@ -202,13 +265,21 @@ function splitHtmlByHeadings(
 ): Array<{ id: string; title: string; text: string }> {
   const headingRe = /<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi;
   const sections: Array<{ id: string; title: string; text: string }> = [];
-  const usedIds = new Map<string, number>();
+  const usedIds = new Set<string>();
 
   const uniqueId = (base: string): string => {
     const slug = slugify(base) || "section";
-    const count = usedIds.get(slug) ?? 0;
-    usedIds.set(slug, count + 1);
-    return count === 0 ? slug : `${slug}-${count + 1}`;
+    if (!usedIds.has(slug)) {
+      usedIds.add(slug);
+      return slug;
+    }
+    let suffix = 2;
+    while (usedIds.has(`${slug}-${suffix}`)) {
+      suffix++;
+    }
+    const candidate = `${slug}-${suffix}`;
+    usedIds.add(candidate);
+    return candidate;
   };
 
   let lastIndex = 0;
@@ -287,10 +358,9 @@ export function webPage(
         }
 
         const nextEtag = res.headers.get("etag");
-        if (nextEtag) etag = nextEtag;
         const nextLastMod = res.headers.get("last-modified");
-        if (nextLastMod) lastModified = nextLastMod;
 
+        // Parse the body completely BEFORE updating validators and snapshot atomically.
         const html = await res.text();
         const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
         const pageTitle = titleMatch ? stripTags(titleMatch[1]) : undefined;
@@ -313,6 +383,8 @@ export function webPage(
           },
         }));
 
+        etag = nextEtag ?? null;
+        lastModified = nextLastMod ?? null;
         lastUpserts = upserts;
         return upserts;
       },

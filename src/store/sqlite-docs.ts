@@ -94,8 +94,12 @@ export function createSqliteDocsStore(db: DatabaseSync): AIStoreDocs {
 
     CREATE INDEX IF NOT EXISTS ai_documents_evict_idx ON ai_documents(
       namespace,
-      COALESCE(CAST(json_extract(metadata_json, '$.priority') AS REAL), 0),
-      COALESCE(CAST(json_extract(metadata_json, '$.timestamp') AS REAL), created_at)
+      CASE WHEN json_type(metadata_json, '$.priority') IN ('integer', 'real')
+           THEN json_extract(metadata_json, '$.priority')
+           ELSE 0 END,
+      CASE WHEN json_type(metadata_json, '$.timestamp') IN ('integer', 'real')
+           THEN json_extract(metadata_json, '$.timestamp')
+           ELSE created_at END
     );
 
     CREATE INDEX IF NOT EXISTS ai_chunks_ns_doc_idx
@@ -160,8 +164,12 @@ export function createSqliteDocsStore(db: DatabaseSync): AIStoreDocs {
     SELECT namespace, id, title, source, metadata_json, created_at
     FROM ai_documents
     WHERE namespace = ?
-    ORDER BY COALESCE(CAST(json_extract(metadata_json, '$.priority') AS REAL), 0) ASC,
-             COALESCE(CAST(json_extract(metadata_json, '$.timestamp') AS REAL), created_at) ASC,
+    ORDER BY CASE WHEN json_type(metadata_json, '$.priority') IN ('integer', 'real')
+                  THEN json_extract(metadata_json, '$.priority')
+                  ELSE 0 END ASC,
+             CASE WHEN json_type(metadata_json, '$.timestamp') IN ('integer', 'real')
+                  THEN json_extract(metadata_json, '$.timestamp')
+                  ELSE created_at END ASC,
              id ASC
     LIMIT ?
   `);

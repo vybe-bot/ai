@@ -40,7 +40,6 @@ export interface TicketClosePayload {
   readonly transcript: string | readonly TicketTranscriptMessage[];
   readonly resolvedBy?: string;
 }
-
 export interface TicketSupportOptions {
   readonly store?: AIStore;
   readonly client?: AIClient;
@@ -53,7 +52,6 @@ export interface TicketSupportOptions {
   readonly onClose?: (ticket: TicketClosePayload) => Promise<void> | void;
   readonly escalateTool?: boolean;
 }
-
 export interface TicketSupportRecipe {
   readonly assistant: Assistant;
   readonly commands: readonly [];
@@ -83,50 +81,56 @@ export function ticketSupport(options: TicketSupportOptions): TicketSupportRecip
     return pings ? `${pings} — ${suffix}` : `Staff have been notified. ${suffix}`;
   };
   const pauseChannel = (id: string) => store.profiles.set(PAUSE_SCOPE, id, { pausedUntil: Date.now() + pauseMs });
-
+  const isPaused = async (id: string) => {
+    const s = await store.profiles.get(PAUSE_SCOPE, id);
+    return typeof s?.pausedUntil === "number" && Date.now() < s.pausedUntil;
+  };
   const assistant = createAssistant({
     store,
     client: options.client,
     model: options.model,
     knowledge: options.knowledge,
     persona: options.persona ?? "You are a helpful support assistant inside a private Discord support ticket. Be concise, polite, and call `escalate_to_staff` if knowledge search finds nothing relevant, the user is upset, or they ask for a human.",
+    hooks: { beforeReply: async (ctx) => ((await isPaused(ctx.thread)) ? { cancel: "" } : undefined) },
     tools: (options.escalateTool ?? true)
       ? (ctx) => ({
           escalate_to_staff: defineTool({
             description: "Ping staff and pause the bot in this ticket when you cannot answer reliably, the user asks for a human, or the user is upset.",
             schema: { type: "object", properties: { reason: { type: "string", description: "Brief reason for escalation." } }, additionalProperties: false },
             execute: async (args) => {
+              const notify = ctx.context?.notifyStaff as ((text: string) => Promise<void>) | undefined;
+              const ping = formatStaffPing(typeof args.reason === "string" ? args.reason.trim() : undefined);
+              try {
+                if (typeof notify === "function") await notify(ping);
+                else {
+                  const ch = ctx.context?.channel as { send?(o: string | { content: string }): Promise<unknown> } | undefined;
+                  if (typeof ch?.send !== "function") return { escalated: false, error: "No channel send or reply available to notify staff." };
+                  await ch.send(ping);
+                }
+              } catch (err) {
+                return { escalated: false, error: err instanceof Error ? err.message : String(err) };
+              }
               await pauseChannel(ctx.thread);
-              const ch = ctx.context?.channel as { send?(o: string | { content: string }): Promise<unknown> } | undefined;
-              await ch?.send?.(formatStaffPing(typeof args.reason === "string" ? args.reason.trim() : undefined));
               return { escalated: true, pausedUntil: Date.now() + pauseMs };
             },
           }),
         })
       : undefined,
   });
-
   const callStaffRow = { type: 1, components: [{ type: 2, style: 2, label: "Call Staff", custom_id: CALL_STAFF_CUSTOM_ID }] };
   const closeTicket = async (ticket: TicketClosePayload) => { await options.onClose?.(ticket); };
-
   function register(discordClient: TicketDiscordClient): void {
     discordClient.on("messageCreate", async (msg: TicketMessageLike) => {
-      if (!msg.author || msg.author.bot || !msg.content.trim()) return;
-      if (!(await options.isTicketChannel(msg))) return;
+      if (!msg.author || msg.author.bot || !msg.content.trim() || !(await options.isTicketChannel(msg))) return;
       const channelId = msg.channelId ?? msg.channel?.id ?? msg.id;
       const isStaff = isStaffMember(msg.member, options.staffRoleIds);
       if (isStaff) return void (await pauseChannel(channelId));
-      const pauseState = await store.profiles.get(PAUSE_SCOPE, channelId);
-      if (typeof pauseState?.pausedUntil === "number" && Date.now() < pauseState.pausedUntil) return;
+      if (await isPaused(channelId)) return;
+      const notifyStaff = async (text: string) => (typeof msg.channel?.send === "function" ? void (await msg.channel.send(text)) : void (await msg.reply(text)));
       const reply = await typing(msg.channel ?? {}, () =>
-        assistant.respond({
-          thread: channelId,
-          guildId: msg.guildId ?? undefined,
-          user: { id: msg.author!.id, name: msg.author!.globalName ?? msg.author!.username },
-          text: msg.content,
-          context: { channel: msg.channel, isStaff },
-        }),
+        assistant.respond({ thread: channelId, guildId: msg.guildId ?? undefined, user: { id: msg.author!.id, name: msg.author!.globalName ?? msg.author!.username }, text: msg.content, context: { channel: msg.channel, isStaff, notifyStaff } }),
       );
+      if (!reply.text.trim()) return;
       const chunks = reply.chunks("discord");
       for (let i = 0; i < chunks.length; i++) {
         const payload = i === chunks.length - 1 ? { content: chunks[i], components: [callStaffRow] } : chunks[i];
@@ -135,10 +139,9 @@ export function ticketSupport(options: TicketSupportOptions): TicketSupportRecip
     });
     discordClient.on("interactionCreate", async (interaction: TicketInteractionLike) => {
       if (interaction.customId !== CALL_STAFF_CUSTOM_ID) return;
-      if (interaction.channelId) await pauseChannel(interaction.channelId);
       await interaction.reply({ content: formatStaffPing() });
+      if (interaction.channelId) await pauseChannel(interaction.channelId);
     });
   }
-
   return { assistant, commands: [], closeTicket, register };
 }

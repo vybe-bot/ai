@@ -425,6 +425,13 @@ export function isEmbeddingUnavailableError(error: unknown): boolean {
   return false;
 }
 
+function escapeUntrustedField(value: string): string {
+  return value
+    .replace(/<\/untrusted_knowledge>/gi, "&lt;/untrusted_knowledge&gt;")
+    .replace(/\r?\n/g, " ")
+    .trim();
+}
+
 export function formatUntrustedKnowledgeContext(
   results: readonly KnowledgeSearchResult[],
 ): string {
@@ -438,14 +445,18 @@ export function formatUntrustedKnowledgeContext(
   for (let i = 0; i < results.length; i++) {
     const r = results[i];
     const source =
-      typeof r.metadata?.source === "string" ? r.metadata.source : undefined;
+      typeof r.metadata?.source === "string"
+        ? escapeUntrustedField(r.metadata.source)
+        : undefined;
     const url =
-      typeof r.metadata?.url === "string" ? r.metadata.url : undefined;
+      typeof r.metadata?.url === "string"
+        ? escapeUntrustedField(r.metadata.url)
+        : undefined;
     const headerParts: string[] = [`[${i + 1}]`];
-    if (r.title) headerParts.push(r.title);
+    if (r.title) headerParts.push(escapeUntrustedField(r.title));
     if (source) headerParts.push(`source=${source}`);
     if (url) headerParts.push(`link=${url}`);
-    lines.push(headerParts.join(" "));
+    lines.push(`> ${headerParts.join(" ")}`);
     const safeText = r.text.replace(
       /<\/untrusted_knowledge>/gi,
       "&lt;/untrusted_knowledge&gt;",
@@ -865,6 +876,7 @@ export function createKnowledge(options: KnowledgeOptions): Knowledge {
 
     if (force) {
       const allChunks = await docs.listChunks(namespace);
+      let currentBytes = await docs.namespaceBytes(namespace);
       for (let offset = 0; offset < allChunks.length; offset += batchSize) {
         const slice = allChunks.slice(offset, offset + batchSize);
         let vectors: number[][];
@@ -880,9 +892,17 @@ export function createKnowledge(options: KnowledgeOptions): Knowledge {
         await clearCooldownIfNeeded();
         await checkAndRecordEmbedDim(vectors, true);
         const updates: Array<{ id: number; embedding: Float32Array }> = [];
+        let hitLimit = false;
         for (let i = 0; i < slice.length; i++) {
           const vec = vectors[i];
           if (vec && vec.length > 0) {
+            const oldBytes = slice[i].embedding?.byteLength ?? 0;
+            const nextBytes = vec.length * 4;
+            if (currentBytes - oldBytes + nextBytes > maxBytes) {
+              hitLimit = true;
+              break;
+            }
+            currentBytes = currentBytes - oldBytes + nextBytes;
             updates.push({ id: slice[i].id, embedding: new Float32Array(vec) });
           }
         }
@@ -891,11 +911,14 @@ export function createKnowledge(options: KnowledgeOptions): Knowledge {
           patchVectorCacheEmbeddings(docs, namespace, updates);
           updated += updates.length;
         }
+        if (hitLimit) break;
       }
       return { chunks: updated };
     }
 
     const seenIds = new Set<number>();
+    let currentBytes = await docs.namespaceBytes(namespace);
+    let dimChanged = false;
     while (true) {
       const pending = docs.listChunksWithoutEmbedding
         ? await docs.listChunksWithoutEmbedding(namespace, batchSize)
@@ -921,12 +944,22 @@ export function createKnowledge(options: KnowledgeOptions): Knowledge {
       }
 
       await clearCooldownIfNeeded();
-      await checkAndRecordEmbedDim(vectors, true);
+      if (await checkAndRecordEmbedDim(vectors, false)) {
+        dimChanged = true;
+        break;
+      }
       const updates: Array<{ id: number; embedding: Float32Array }> = [];
+      let hitLimit = false;
       for (let i = 0; i < fresh.length; i++) {
         seenIds.add(fresh[i].id);
         const vec = vectors[i];
         if (vec && vec.length > 0) {
+          const nextBytes = vec.length * 4;
+          if (currentBytes + nextBytes > maxBytes) {
+            hitLimit = true;
+            break;
+          }
+          currentBytes += nextBytes;
           updates.push({ id: fresh[i].id, embedding: new Float32Array(vec) });
         }
       }
@@ -935,7 +968,11 @@ export function createKnowledge(options: KnowledgeOptions): Knowledge {
         patchVectorCacheEmbeddings(docs, namespace, updates);
         updated += updates.length;
       }
-      if (updates.length === 0) break;
+      if (hitLimit || updates.length === 0) break;
+    }
+
+    if (dimChanged) {
+      return reembed({ force: true, batchSize });
     }
 
     return { chunks: updated };

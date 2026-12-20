@@ -473,6 +473,7 @@ export function createAssistant(config: AssistantConfig): Assistant {
   }
 
   function resolveThreadId(ctx: AssistantContext): string {
+    let base: string;
     if (
       config.memory &&
       typeof config.memory === "object" &&
@@ -480,13 +481,21 @@ export function createAssistant(config: AssistantConfig): Assistant {
       config.memory.scope
     ) {
       if (typeof config.memory.scope === "function") {
-        return config.memory.scope(ctx);
+        base = config.memory.scope(ctx);
+      } else if (config.memory.scope === "user") {
+        base = ctx.user.id;
+      } else {
+        base = ctx.thread;
       }
-      if (config.memory.scope === "user") {
-        return ctx.user.id;
-      }
+    } else {
+      base = ctx.thread;
     }
-    return ctx.thread;
+    // Partition thread history by privilege when an Ingestor enforces public/staff namespaces,
+    // so staff knowledge search results are never replayed to non-staff users.
+    if (isIngestor(config.knowledge) && ctx.context?.isStaff === true) {
+      return `${base}:staff`;
+    }
+    return base;
   }
 
   function getMemory(thread: string, user?: string): AIMemoryV2 | null {
@@ -685,7 +694,22 @@ export function createAssistant(config: AssistantConfig): Assistant {
         }
 
         const mem = getMemory(resolvedThread, input.user.id);
-        const history = mem ? await mem.load() : [];
+        const rawHistory = mem ? await mem.load() : [];
+        // Defense in depth: if a caller supplies a shared AIMemoryV2 instance,
+        // strip search_knowledge tool results when serving a non-staff request on an Ingestor.
+        const history =
+          isIngestor(config.knowledge) && ctx.context?.isStaff !== true
+            ? rawHistory.filter((m) => {
+                if (m.role !== "tool" || !Array.isArray(m.content)) return true;
+                return !m.content.some(
+                  (part) =>
+                    typeof part === "object" &&
+                    part !== null &&
+                    "toolName" in part &&
+                    (part as { toolName?: unknown }).toolName === "search_knowledge",
+                );
+              })
+            : rawHistory;
 
         const personaText =
           typeof config.persona === "function"

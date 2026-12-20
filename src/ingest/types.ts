@@ -56,7 +56,12 @@ export interface SourceContext {
   /** Safely re-routes matching documents to a new visibility/metadata (upsert -> update loc -> remove old). */
   readonly reroute?: (
     filter: Record<string, unknown>,
-    update: { readonly visibility: string; readonly [key: string]: unknown },
+    update:
+      | { readonly visibility: string; readonly [key: string]: unknown }
+      | ((doc: {
+          readonly id: string;
+          readonly metadata?: Record<string, unknown>;
+        }) => { readonly visibility: string; readonly [key: string]: unknown } | null),
   ) => Promise<number>;
   /** Scoped persistent metadata for source state (e.g. per-channel last-seen message id). */
   readonly getMeta?: (key: string) => Promise<string | null>;
@@ -75,10 +80,13 @@ export interface IngestSource {
   backfill?(ctx: SourceContext, cursor: string | null): AsyncIterable<IngestPage>;
 
   /**
-   * Live changes. Call emit for each event. Return an unsubscribe function.
-   * Omit for pull-only sources (see `poll`).
+   * Live changes. Call emit for each event. Optional `onCommit` runs only after the event is durably written.
+   * Return an unsubscribe function. Omit for pull-only sources (see `poll`).
    */
-  watch?(ctx: SourceContext, emit: (event: IngestEvent) => void): () => void;
+  watch?(
+    ctx: SourceContext,
+    emit: (event: IngestEvent, onCommit?: () => Promise<void> | void) => void,
+  ): () => void;
 
   /**
    * Pull-only sources (a web page, RSS). The engine calls this on `every`.
@@ -96,6 +104,10 @@ export interface StepContext {
   readonly store: AIStore;
   readonly budget?: Budget;
   readonly log: IngestLogger;
+  /** Optional commit hooks executed only after the batch write succeeds. */
+  readonly onCommit?: Array<() => Promise<void>>;
+  /** Returns true when `(sourceId, eventId)` already exists in storage or group state. */
+  readonly hasStoredId?: (sourceId: string, eventId: string) => Promise<boolean>;
 }
 
 export type IngestStep = (
@@ -172,7 +184,12 @@ export interface Ingestor {
   /** Re-route matching documents to a new visibility/metadata across namespaces. */
   reroute(
     filter: Record<string, unknown>,
-    update: { readonly visibility: string; readonly [key: string]: unknown },
+    update:
+      | { readonly visibility: string; readonly [key: string]: unknown }
+      | ((doc: {
+          readonly id: string;
+          readonly metadata?: Record<string, unknown>;
+        }) => { readonly visibility: string; readonly [key: string]: unknown } | null),
   ): Promise<number>;
   knowledge(namespace: string): Knowledge;
   status(): IngestStatus;
