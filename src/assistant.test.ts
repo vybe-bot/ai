@@ -1,7 +1,8 @@
 import type { LanguageModelV4 } from "@ai-sdk/provider";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { createAssistant } from "./assistant.js";
+import type { ModelMessage } from "ai";
+import { createAssistant, stripKnowledgeToolHistory } from "./assistant.js";
 import { createAI } from "./client.js";
 import { AIInsufficientCreditsError } from "./errors.js";
 import { createKnowledge } from "./knowledge.js";
@@ -457,5 +458,49 @@ describe("L3 createAssistant", () => {
     });
     expect(oldButtonClick.error).toBe("bad_request");
     expect(oldButtonClick.text).toBe("This request expired, ask again.");
+  });
+});
+
+describe("stripKnowledgeToolHistory", () => {
+  it("drops search_knowledge calls together with their results", () => {
+    const history: ModelMessage[] = [
+      { role: "user", content: "when is the next update" },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Let me check." },
+          { type: "tool-call", toolCallId: "a", toolName: "search_knowledge", input: { query: "update" } },
+          { type: "tool-call", toolCallId: "b", toolName: "escalate_to_staff", input: {} },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", toolCallId: "a", toolName: "search_knowledge", output: { type: "json", value: { secret: 1 } } },
+          { type: "tool-result", toolCallId: "b", toolName: "escalate_to_staff", output: { type: "json", value: { ok: true } } },
+        ],
+      },
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "c", toolName: "search_knowledge", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "c", toolName: "search_knowledge", output: { type: "json", value: {} } }] },
+      { role: "assistant", content: [{ type: "text", text: "Coming in 2027." }] },
+    ];
+
+    expect(stripKnowledgeToolHistory(history)).toEqual([
+      { role: "user", content: "when is the next update" },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Let me check." },
+          { type: "tool-call", toolCallId: "b", toolName: "escalate_to_staff", input: {} },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", toolCallId: "b", toolName: "escalate_to_staff", output: { type: "json", value: { ok: true } } },
+        ],
+      },
+      { role: "assistant", content: [{ type: "text", text: "Coming in 2027." }] },
+    ]);
   });
 });
