@@ -4,6 +4,7 @@ import {
   embedMany,
   generateText,
   NoObjectGeneratedError,
+  NoOutputGeneratedError,
   Output,
   stepCountIs,
   streamText,
@@ -577,26 +578,65 @@ function createAIClientInternal(
         totalTokens: 0,
       };
 
+      // The repair attempt sends a different body, so it must not reuse the
+      // first attempt's Idempotency-Key: the gateway rejects a reused key with
+      // a different body (409 idempotency_conflict). AI SDK transport retries
+      // inside one attempt still share that attempt's key.
+      const explicitIdempotencyKey = hasHeader(
+        { ...options.headers, ...callOptions.headers },
+        "Idempotency-Key",
+      );
+      const headersForAttempt = (
+        attempt: number,
+      ): Record<string, string> | undefined => {
+        if (attempt === 0 || !headers) return headers;
+        const keyName = Object.keys(headers).find(
+          (name) => name.toLowerCase() === "idempotency-key",
+        );
+        if (!keyName) return headers;
+        return {
+          ...headers,
+          [keyName]: explicitIdempotencyKey
+            ? `${headers[keyName]}:repair-${attempt}`
+            : randomUUID(),
+        };
+      };
+
+      let maxOutputTokens = callOptions.maxTokens;
+
       for (let attempt = 0; attempt < 2; attempt++) {
+        let failure: unknown;
+        let failedText: string | undefined;
+        let truncated = false;
+
         try {
           const res = await generateText({
             model: resolved.model,
             messages: currentMessages,
             system: hoisted.system,
             output,
-            maxOutputTokens: callOptions.maxTokens,
+            maxOutputTokens,
             temperature: callOptions.temperature,
             maxRetries:
               callOptions.maxRetries ?? options.maxRetries ?? DEFAULT_MAX_RETRIES,
             abortSignal: callOptions.abortSignal,
-            headers,
+            headers: headersForAttempt(attempt),
           });
 
           totalUsage = addUsage(totalUsage, toUsage(res.usage));
-          return {
-            object: res.output,
-            usage: totalUsage,
-          };
+          try {
+            return {
+              object: res.output,
+              usage: totalUsage,
+            };
+          } catch (outputErr) {
+            // The AI SDK skips parsing when the model returned no text, for
+            // example a reasoning model that spent the whole token budget
+            // thinking, and reading `output` then throws NoOutputGeneratedError.
+            if (!NoOutputGeneratedError.isInstance(outputErr)) throw outputErr;
+            failure = outputErr;
+            truncated = res.finishReason === "length";
+          }
         } catch (err) {
           const isSchemaErr =
             NoObjectGeneratedError.isInstance(err) ||
@@ -607,27 +647,48 @@ function createAIClientInternal(
             throw err;
           }
 
-          if (NoObjectGeneratedError.isInstance(err) && err.usage) {
-            totalUsage = addUsage(totalUsage, toUsage(err.usage));
+          if (NoObjectGeneratedError.isInstance(err)) {
+            if (err.usage) totalUsage = addUsage(totalUsage, toUsage(err.usage));
+            failedText = err.text;
+            truncated = err.finishReason === "length";
           }
+          failure = err;
+        }
 
-          if (attempt === 0) {
-            if (NoObjectGeneratedError.isInstance(err) && err.text) {
-              currentMessages.push({ role: "assistant", content: err.text });
-            }
-            const errMsg = err instanceof Error ? err.message : String(err);
-            currentMessages.push({
-              role: "user",
-              content: `Your previous output failed schema validation: ${errMsg}. Return valid JSON matching the schema.`,
-            });
+        if (truncated) {
+          // Asking the model to fix JSON it could not finish only fails again,
+          // so retry once with twice the room instead.
+          if (attempt === 0 && maxOutputTokens !== undefined) {
+            maxOutputTokens *= 2;
             continue;
           }
-
           throw new AIRequestError(
-            err instanceof Error ? err.message : "Object generation failed schema validation",
-            { reason: "bad_request", code: "invalid_object", cause: err },
+            `The model hit the output token limit${
+              maxOutputTokens !== undefined ? ` (maxTokens ${maxOutputTokens})` : ""
+            } before finishing the object. Raise maxTokens: reasoning models spend part of it thinking.`,
+            { reason: "bad_request", code: "output_truncated", cause: failure },
           );
         }
+
+        if (attempt === 0) {
+          if (failedText) {
+            currentMessages.push({ role: "assistant", content: failedText });
+          }
+          const errMsg =
+            failure instanceof Error ? failure.message : String(failure);
+          currentMessages.push({
+            role: "user",
+            content: `Your previous output failed schema validation: ${errMsg}. Return valid JSON matching the schema.`,
+          });
+          continue;
+        }
+
+        throw new AIRequestError(
+          failure instanceof Error
+            ? failure.message
+            : "Object generation failed schema validation",
+          { reason: "bad_request", code: "invalid_object", cause: failure },
+        );
       }
 
       throw new AIRequestError("Object generation failed schema validation", {

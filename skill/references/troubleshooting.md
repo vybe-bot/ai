@@ -158,6 +158,7 @@ export async function v2Turn(
 
 ## Pitfalls
 
+- **`output_truncated` or empty replies**: The model hit `maxTokens` (or `guards.tokenBudget({ maxOutputTokens })`) before it finished, usually because a reasoning model spent the budget thinking. Raise the limit to 2000 or more, or remove it.
 - **Swallowing `not_configured` / `bad_request` silently**: Because `isAIUnavailable(err)` returns `false` for `AIConfigError` and `AIRequestError`, log `reply.error` in `hooks.onError` or handle non-outage errors explicitly so config bugs don't stay invisible.
 - **Showing `audience: "owner"` messages to regular members**: Never send `aiErrorMessage(err, { audience: "owner" })` in public chat; restrict owner diagnostics to DMs, logs, or admin-only commands.
 - **Logging `err.message` raw from custom providers**: Provider payloads can echo request snippets; prefer logging `reason`, `code`, `status`, and `requestId`.

@@ -16,6 +16,7 @@ description: Build AI features, chatbots, auto-replies, summaries, moderation, k
 7. For BYOK keys pasted by users in chat, never echo them back; move them to secure env vars and instruct the user to rotate them.
 8. Keep persistent bot data (`sqliteStore()`) under `$PERSISTENT_DATA_DIR` (or pass the bot's shared `DatabaseSync` via `sqliteStore({ db })`).
 9. For a knowledge base the server builds by itself, use `@vybebot/ai/ingest`; never hand-write backfill, sync, or delete handling.
+10. Leave `maxTokens` (and `guards.tokenBudget({ maxOutputTokens })`) unset, or give it at least 2000. VybeBot tiers can route to reasoning models, and the thinking counts against the limit: a cap of a few hundred tokens often ends with no answer at all (`ai.object` then throws `AIRequestError` with `code: "output_truncated"`). Limit reply length in the prompt, not with a small `maxTokens`.
 10. Keep `discordChannels` visibility on `"auto"` unless the user asks otherwise.
 
 ## Decision ladder

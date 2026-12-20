@@ -17,6 +17,7 @@ Every guard in `guards` is an AI SDK v4 `LanguageModelMiddleware`. They work ide
   - `action: "flag"` (default) sets `providerMetadata.vybebot.moderation`; `action: "block"` throws `AIRequestError` (`code: "moderation_flagged"`).
 - **`guards.tokenBudget({ maxInputTokens?, maxOutputTokens? })`**
   - Preserves `system` messages while dropping the oldest non-system messages past `maxInputTokens` (~4 chars/token), and caps `maxOutputTokens`.
+  - `maxOutputTokens` includes reasoning tokens. Keep it at 2000 or more (or leave it out) when the model may be a reasoning model; a cap of a few hundred tokens can leave no room for the answer.
 
 ## Middleware order
 
@@ -36,7 +37,7 @@ import { vybe } from "@vybebot/ai/models";
 const safeAI = createAI({
   use: [
     guards.redactSecrets(),
-    guards.tokenBudget({ maxInputTokens: 4000, maxOutputTokens: 800 }),
+    guards.tokenBudget({ maxInputTokens: 4000, maxOutputTokens: 2000 }),
   ],
 });
 

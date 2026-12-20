@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An embedding outage while adding documents no longer switches the namespace to keyword-only; the keyword-only fallback now uses a cooldown (`keywordOnlyCooldownMs`) and recovers on its own.
 - `ticketSupport`'s default persona tells the model to call `escalate_to_staff` instead of only suggesting staff, and the "Call Staff" button now also pauses the bot in that ticket.
 
+### Fixed
+- `ai.object()` repair attempts now send a fresh `Idempotency-Key` (or `<key>:repair-1` when the caller set one). Reusing the first attempt's key with a different body made the gateway reject the repair with 409 `idempotency_conflict`.
+- `ai.object()` no longer reports a model that hit the token limit as an `upstream` outage. When the model stops at `maxTokens` before finishing the object (for example a reasoning model that spent the budget thinking), it retries once with twice the `maxTokens`, then throws `AIRequestError` with `code: "output_truncated"`.
+- The skill now warns that `maxTokens` and `tokenBudget({ maxOutputTokens })` include reasoning tokens, and recommends leaving them unset or at 2000 or more.
+
 ## [1.1.0] - 2026-12-17
 
 ### Added
