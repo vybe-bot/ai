@@ -109,6 +109,17 @@ function attachPromptInjectionMetadata(
   };
 }
 
+export function detectPromptInjection(text: string): string[] {
+  if (!text.trim()) return [];
+  const reasons: string[] = [];
+  for (const rule of HEURISTIC_RULES) {
+    if (rule.pattern.test(text)) {
+      reasons.push(rule.reason);
+    }
+  }
+  return reasons;
+}
+
 export function promptInjection(
   options: PromptInjectionOptions = {},
 ): LanguageModelMiddleware {

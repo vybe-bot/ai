@@ -10,7 +10,7 @@ import {
 import type { CreateAIOptions, PublicAIConfig, ResolvedAIConfig } from "./types.js";
 import { SDK_VERSION } from "./version.js";
 
-export type AIModelTier = "fast" | "smart" | "vision";
+export type AIModelTier = "fast" | "smart" | "vision" | "embed";
 
 export interface VybeModelOptions {
   readonly fallback?: readonly (AIModelTier | (string & {}))[];
@@ -31,7 +31,15 @@ export interface VybeModelsClient {
     tierOrId?: AIModelTier | (string & {}),
     options?: VybeModelOptions,
   ): LanguageModel;
-  embeddingModel(id?: string, options?: { readonly headers?: Record<string, string> }): EmbeddingModel;
+  embeddingModel(
+    idOrOptions?:
+      | string
+      | {
+          readonly tier?: AIModelTier | (string & {});
+          readonly headers?: Record<string, string>;
+        },
+    options?: { readonly headers?: Record<string, string> },
+  ): EmbeddingModel;
   credentials(): PublicAIConfig;
   models(): Promise<VybeModelInfo[]>;
 }
@@ -47,7 +55,12 @@ export function _clearModelsCacheForTest(): void {
 }
 
 export function isAIModelTier(value: string): value is AIModelTier {
-  return value === "fast" || value === "smart" || value === "vision";
+  return (
+    value === "fast" ||
+    value === "smart" ||
+    value === "vision" ||
+    value === "embed"
+  );
 }
 
 function resolveModelIdForConfig(
@@ -67,6 +80,9 @@ function resolveModelIdForConfig(
     }
     if (tierOrId === "vision") {
       return def?.visionModel ?? config.model;
+    }
+    if (tierOrId === "embed") {
+      return def?.defaultEmbeddingModel ?? config.embeddingModel ?? config.model;
     }
     return config.model;
   }
@@ -243,20 +259,35 @@ export function createVybeModels(options: CreateVybeModelsOptions = {}): VybeMod
       return createFallbackLanguageModel(candidates);
     },
 
-    embeddingModel(id, callOpts = {}) {
+    embeddingModel(idOrOptions, callOpts = {}) {
       const config = resolveAIConfig(options);
       if (!config.supportsEmbeddings) {
         throw new AIConfigError(
           `Provider "${config.provider}" does not support embeddings.`,
         );
       }
-      const modelId = id ?? config.embeddingModel;
+      const id =
+        typeof idOrOptions === "string"
+          ? idOrOptions
+          : idOrOptions?.tier;
+      const mergedCallOpts =
+        typeof idOrOptions === "object" && idOrOptions !== null
+          ? { headers: { ...idOrOptions.headers, ...callOpts.headers } }
+          : callOpts;
+      const resolvedTierId =
+        id === "embed"
+          ? config.isGateway
+            ? "vybebot/embed"
+            : (BUILT_IN_PROVIDERS[config.provider]?.defaultEmbeddingModel ??
+                config.embeddingModel)
+          : id;
+      const modelId = resolvedTierId ?? config.embeddingModel;
       if (!modelId) {
         throw new AIConfigError(
           `No embedding model configured for provider "${config.provider}". Pass an embedding model id.`,
         );
       }
-      const headers = mergeDefaultHeaders(config, options.headers, callOpts.headers);
+      const headers = mergeDefaultHeaders(config, options.headers, mergedCallOpts.headers);
       return createProviderModelFactory(
         config,
         headers,

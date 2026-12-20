@@ -720,6 +720,24 @@ export function attachDiscord(
   };
 }
 
+export {
+  discordChannels,
+  isPrivateThread,
+  resolveChannelVisibility,
+  type ChannelMatcher,
+  type DiscordChannelsOptions,
+  type DiscordPermissionOverwriteLike,
+  type DiscordPermissionsCheckLike,
+  type DiscordSourceChannelLike,
+  type DiscordSourceClientLike,
+  type DiscordSourceEmbedFieldLike,
+  type DiscordSourceEmbedLike,
+  type DiscordSourceGuildLike,
+  type DiscordSourceMessageFlagsLike,
+  type DiscordSourceMessageLike,
+  type DiscordSourceRoleLike,
+} from "./channels.js";
+
 export const discord = {
   attach: attachDiscord,
   replyTo: replyToDiscord,

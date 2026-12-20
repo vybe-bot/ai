@@ -17,6 +17,7 @@ Every guard in `guards` is an AI SDK v4 `LanguageModelMiddleware`. They work ide
   - `action: "flag"` (default) sets `providerMetadata.vybebot.moderation`; `action: "block"` throws `AIRequestError` (`code: "moderation_flagged"`).
 - **`guards.tokenBudget({ maxInputTokens?, maxOutputTokens? })`**
   - Preserves `system` messages while dropping the oldest non-system messages past `maxInputTokens` (~4 chars/token), and caps `maxOutputTokens`.
+  - `maxOutputTokens` includes reasoning tokens. Keep it at 2000 or more (or leave it out) when the model may be a reasoning model; a cap of a few hundred tokens can leave no room for the answer.
 
 ## Middleware order
 
@@ -36,7 +37,7 @@ import { vybe } from "@vybebot/ai/models";
 const safeAI = createAI({
   use: [
     guards.redactSecrets(),
-    guards.tokenBudget({ maxInputTokens: 4000, maxOutputTokens: 800 }),
+    guards.tokenBudget({ maxInputTokens: 4000, maxOutputTokens: 2000 }),
   ],
 });
 
@@ -150,9 +151,10 @@ export async function handleGuardedRequest(
 - **Double cost with `deep: true` or `moderation`**: Deep prompt injection and `moderation()` each make an extra `"fast"` classification call per request unless you provide a custom `classifyFn`.
 - **Stream buffering latency**: `redactSecrets()` and `scrubSystemPrompt()` hold a small character tail while streaming so split tokens (like `Bearer ...` or leaked system spans) are scrubbed before reaching the user.
 - **Passing `AIStore` instead of `AIStoreUsage` to `budget({ store })`**: `budget` expects `store.usage` (`AIStoreUsage`), not the full `AIStore` returned by `sqliteStore()`.
+- **Untrusted retrieved content (`@vybebot/ai/ingest` / `createKnowledge`)**: `guards.promptInjection()` scans `role: "user"` messages only. Ingested chat arrives as tool output, so `kb.asTool()` screens retrieved chunks with `detectPromptInjection` (default `"drop"`) and wraps remaining passages in a quoted `<untrusted_knowledge>` block. Keep `discordChannels` visibility on `"auto"` so private channels never land in public namespaces, and never drop `op === "delete"` events in custom ingestion steps.
 - **Passing different options to `allow()` and `retryAfter()`**: Because `ai.cooldown` shares one sliding bucket per `userId`, pass the exact same `{ perMinute }` / `{ max, windowMs }` options to both `allow()` and `retryAfter()`.
 - **Forgetting `budget.record()`**: `check()` only reads usage; counters do not increment unless you call `record({ user, guild, usage })` after the AI call completes.
 - **Calling `ai.credits()` at startup**: `ai.credits()` is passive (updated from gateway response headers), so it returns `null` until at least one gateway call has finished.
 
 Go lower: [primitives](./primitives.md) and [API reference](./api-reference.md)
-Go higher: [createAssistant](./assistant.md) and [Discord and Telegram adapters](./adapters.md)
+Go higher: [Ingestion](./ingestion.md), [createAssistant](./assistant.md), and [Discord and Telegram adapters](./adapters.md)

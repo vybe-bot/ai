@@ -19,7 +19,11 @@ async function startFakeServer(
     callIndex: number,
   ) => void,
 ) {
-  const requests: Array<{ url: string; body: unknown }> = [];
+  const requests: Array<{
+    url: string;
+    body: unknown;
+    headers: IncomingMessage["headers"];
+  }> = [];
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const chunks: Buffer[] = [];
     req.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
@@ -28,6 +32,7 @@ async function startFakeServer(
       const rec = {
         url: req.url ?? "/",
         body: raw ? JSON.parse(raw) : undefined,
+        headers: req.headers,
       };
       requests.push(rec);
       handler(rec, res, requests.length);
@@ -49,7 +54,11 @@ function sendJson(res: ServerResponse, status: number, payload: unknown) {
   res.end(JSON.stringify(payload));
 }
 
-function completion(content: string, model = "vybebot/fast") {
+function completion(
+  content: string,
+  model = "vybebot/fast",
+  finishReason = "stop",
+) {
   return {
     id: "chatcmpl-p3",
     object: "chat.completion",
@@ -59,7 +68,7 @@ function completion(content: string, model = "vybebot/fast") {
       {
         index: 0,
         message: { role: "assistant", content },
-        finish_reason: "stop",
+        finish_reason: finishReason,
       },
     ],
     usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
@@ -276,6 +285,103 @@ describe("PR3 L1 extended primitives", () => {
       (e: unknown) => e instanceof AIRequestError && e.reason === "bad_request",
     );
     expect(srv.requests).toHaveLength(4);
+  });
+
+  it("gives the ai.object() repair attempt its own Idempotency-Key", async () => {
+    let call = 0;
+    const srv = await startFakeServer((_req, res) => {
+      call++;
+      sendJson(
+        res,
+        200,
+        completion(
+          JSON.stringify(call % 2 === 1 ? { name: "Alice" } : { name: "Alice", age: 30 }),
+        ),
+      );
+    });
+
+    const client = createAI({
+      onError: false,
+      env: { VYBEBOT_AI_BASE_URL: srv.baseURL, VYBEBOT_AI_API_KEY: "vbai_obj" },
+    });
+    const schema = z.object({ name: z.string(), age: z.number().int() });
+
+    await client.object({ schema, prompt: "Alice is 30" });
+    const [first, repair] = srv.requests.map((r) => r.headers["idempotency-key"]);
+    expect(typeof first).toBe("string");
+    expect(typeof repair).toBe("string");
+    expect(repair).not.toBe(first);
+
+    // A caller-supplied key stays stable across process retries: the repair
+    // attempt derives its key from it instead of picking a random one.
+    await client.object({
+      schema,
+      prompt: "Alice is 30",
+      headers: { "Idempotency-Key": "ticket-42" },
+    });
+    expect(srv.requests[2].headers["idempotency-key"]).toBe("ticket-42");
+    expect(srv.requests[3].headers["idempotency-key"]).toBe("ticket-42:repair-1");
+  });
+
+  it("retries ai.object() with twice the maxTokens when the model hits the limit with no output", async () => {
+    let call = 0;
+    const srv = await startFakeServer((_req, res) => {
+      call++;
+      if (call === 1) {
+        // A reasoning model spent the whole budget thinking: no text at all.
+        sendJson(res, 200, completion("", "vybebot/fast", "length"));
+        return;
+      }
+      sendJson(res, 200, completion(JSON.stringify({ answer: "yes" })));
+    });
+
+    const client = createAI({
+      onError: false,
+      env: { VYBEBOT_AI_BASE_URL: srv.baseURL, VYBEBOT_AI_API_KEY: "vbai_obj" },
+    });
+
+    const result = await client.object({
+      schema: z.object({ answer: z.string() }),
+      prompt: "Answer",
+      maxTokens: 100,
+    });
+    expect(result.object).toEqual({ answer: "yes" });
+    expect(srv.requests).toHaveLength(2);
+
+    const bodies = srv.requests.map((r) => r.body as Record<string, unknown>);
+    const limit = (b: Record<string, unknown>) =>
+      b.max_tokens ?? b.max_completion_tokens;
+    expect(limit(bodies[0])).toBe(100);
+    expect(limit(bodies[1])).toBe(200);
+    // No "fix your JSON" repair message: the retry resends the same prompt.
+    expect(bodies[1].messages).toEqual(bodies[0].messages);
+  });
+
+  it("throws output_truncated from ai.object() when the token limit is hit again or no maxTokens was set", async () => {
+    const srv = await startFakeServer((_req, res) => {
+      sendJson(res, 200, completion('{"answer": "ye', "vybebot/fast", "length"));
+    });
+
+    const client = createAI({
+      onError: false,
+      env: { VYBEBOT_AI_BASE_URL: srv.baseURL, VYBEBOT_AI_API_KEY: "vbai_obj" },
+    });
+    const schema = z.object({ answer: z.string() });
+    const isTruncated = (e: unknown) =>
+      e instanceof AIRequestError &&
+      e.reason === "bad_request" &&
+      e.code === "output_truncated";
+
+    await expect(
+      client.object({ schema, prompt: "Answer", maxTokens: 50 }),
+    ).rejects.toSatisfy(isTruncated);
+    expect(srv.requests).toHaveLength(2);
+
+    // Without maxTokens there is no budget to raise, so it fails at once.
+    await expect(client.object({ schema, prompt: "Answer" })).rejects.toSatisfy(
+      isTruncated,
+    );
+    expect(srv.requests).toHaveLength(3);
   });
 
   it("supports ai.classify() for single and multi labels with descriptions", async () => {

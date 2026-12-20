@@ -113,6 +113,7 @@ try {
         "@vybebot/ai/models": [join(rootDir, "dist", "models.d.ts")],
         "@vybebot/ai/core": [join(rootDir, "dist", "core.d.ts")],
         "@vybebot/ai/assistant": [join(rootDir, "dist", "assistant.d.ts")],
+        "@vybebot/ai/ingest": [join(rootDir, "dist", "ingest", "index.d.ts")],
         "@vybebot/ai/discord": [join(rootDir, "dist", "discord", "index.d.ts")],
         "@vybebot/ai/telegram": [join(rootDir, "dist", "telegram", "index.d.ts")],
         "@vybebot/ai/recipes": [join(rootDir, "dist", "recipes", "index.d.ts")],

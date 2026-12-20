@@ -12,6 +12,7 @@ const ENTRYPOINTS = [
   { subpath: "@vybebot/ai/models", dts: "dist/models.d.ts" },
   { subpath: "@vybebot/ai/core", dts: "dist/core.d.ts" },
   { subpath: "@vybebot/ai/assistant", dts: "dist/assistant.d.ts" },
+  { subpath: "@vybebot/ai/ingest", dts: "dist/ingest/index.d.ts" },
   { subpath: "@vybebot/ai/discord", dts: "dist/discord/index.d.ts" },
   { subpath: "@vybebot/ai/telegram", dts: "dist/telegram/index.d.ts" },
   { subpath: "@vybebot/ai/recipes", dts: "dist/recipes/index.d.ts" },

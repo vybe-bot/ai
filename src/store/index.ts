@@ -59,11 +59,23 @@ export interface AIStoreDocs {
     chunks: readonly StoredChunkInput[],
   ): Promise<void>;
   removeDocument(namespace: string, id: string): Promise<boolean>;
+  removeWhere?(
+    namespace: string,
+    filter: Record<string, unknown>,
+  ): Promise<string[]>;
+  moveDocument?(
+    fromNamespace: string,
+    toNamespace: string,
+    id: string,
+    nextMetadata?: Record<string, unknown>,
+  ): Promise<boolean>;
   listDocuments(
     namespace: string,
     opts?: { readonly limit?: number; readonly offset?: number },
   ): Promise<StoredDocument[]>;
+  listForEviction?(namespace: string, limit: number): Promise<StoredDocument[]>;
   countDocuments(namespace: string): Promise<number>;
+  documentBytes?(namespace: string, id: string): Promise<number>;
   namespaceBytes(namespace: string): Promise<number>;
   searchBM25(
     namespace: string,
@@ -71,8 +83,18 @@ export interface AIStoreDocs {
     limit: number,
   ): Promise<StoredChunkMatch[]>;
   listChunks(namespace: string): Promise<StoredChunkMatch[]>;
+  listChunksForDoc?(namespace: string, docId: string): Promise<StoredChunkMatch[]>;
+  listChunksWithoutEmbedding?(
+    namespace: string,
+    limit: number,
+  ): Promise<StoredChunkMatch[]>;
+  updateChunkEmbeddings?(
+    updates: readonly { readonly id: number; readonly embedding: Float32Array }[],
+  ): Promise<void>;
   isKeywordOnly(namespace: string): Promise<boolean>;
   setKeywordOnly(namespace: string, value: boolean): Promise<void>;
+  getKeywordOnlyUntil?(namespace: string): Promise<number | null>;
+  setKeywordOnlyUntil?(namespace: string, untilMs: number | null): Promise<void>;
 }
 
 export interface UsageRecord {
@@ -96,6 +118,7 @@ export interface AIStoreUsage {
 export interface AIStoreMeta {
   get(key: string): Promise<string | null>;
   set(key: string, value: string): Promise<void>;
+  delete?(key: string): Promise<void>;
 }
 
 export interface AIStore {

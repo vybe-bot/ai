@@ -158,11 +158,13 @@ export async function v2Turn(
 
 ## Pitfalls
 
+- **`output_truncated` or empty replies**: The model hit `maxTokens` (or `guards.tokenBudget({ maxOutputTokens })`) before it finished, usually because a reasoning model spent the budget thinking. Raise the limit to 2000 or more, or remove it.
 - **Swallowing `not_configured` / `bad_request` silently**: Because `isAIUnavailable(err)` returns `false` for `AIConfigError` and `AIRequestError`, log `reply.error` in `hooks.onError` or handle non-outage errors explicitly so config bugs don't stay invisible.
 - **Showing `audience: "owner"` messages to regular members**: Never send `aiErrorMessage(err, { audience: "owner" })` in public chat; restrict owner diagnostics to DMs, logs, or admin-only commands.
 - **Logging `err.message` raw from custom providers**: Provider payloads can echo request snippets; prefer logging `reason`, `code`, `status`, and `requestId`.
 - **Switching to `createMemory({ thread })` before 1.0 threads migrate**: Lazy migration from `vybebot-ai-memory.sqlite` runs when `ai.memory(id)` (or `createMemory(id)`) opens a thread. Read `ai.memory(id).messages()` once before switching to `createMemory({ store, thread: id })` if you need old histories immediately.
-- **Pinning `"@vybebot/ai": "1.1.0"` without `^`**: Always declare `"^1.1.0"` in `package.json` so patch fixes install cleanly.
+- **Pinning `"@vybebot/ai": "1.1.0"` without `^`**: Always declare `"^1.2.0"` in `package.json` so patch fixes install cleanly.
+- **"Bot doesn't know X" (ingestion)**: Check `ingestor.status()` for source `phase`, `backfilled`, `pending`, `lastError`, and whether the namespace is `keywordOnly`. Verify `GatewayIntentBits.MessageContent` is enabled, the channel name/ID matches `channels`, and the visibility namespace (`public` vs `staff`) matches who asked.
 
 Go lower: [primitives](./primitives.md) and [API reference](./api-reference.md)
-Go higher: [createAssistant](./assistant.md), [setup](./setup.md), and [memory and knowledge](./memory-and-knowledge.md)
+Go higher: [Ingestion](./ingestion.md), [createAssistant](./assistant.md), [setup](./setup.md), and [memory and knowledge](./memory-and-knowledge.md)

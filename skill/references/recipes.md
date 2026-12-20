@@ -16,13 +16,16 @@ Creates a dedicated AI chat channel configured via `/ai setup [channel]` (saved 
 
 ## `recipes.ticketSupport(options)`
 
-Auto-replies in private support ticket channels, pauses for `pauseMinutes` in `"recipe:ticket-pause"` whenever a member with a role in `staffRoleIds` speaks, and attaches a `"Call Staff"` button (`CALL_STAFF_CUSTOM_ID = "vybeai:call-staff"`) that pings `staffRoleIds`.
+Auto-replies in private support ticket channels, pauses for `pauseMinutes` in `"recipe:ticket-pause"` whenever a member with a role in `staffRoleIds` speaks (or when the **Call Staff** button / `escalate_to_staff` tool fires), and attaches a `"Call Staff"` button (`CALL_STAFF_CUSTOM_ID = "vybeai:call-staff"`) that pings `staffRoleIds`.
 
 | Option | Type | Default | Purpose |
 | --- | --- | --- | --- |
 | `isTicketChannel` | `(msg) => boolean \| Promise<boolean>` | required | Match ticket channels (e.g. `parentId` or `"ticket-"` prefix) |
 | `staffRoleIds` | `readonly string[]` | required | Role IDs that pause the bot and get pinged on escalation |
-| `pauseMinutes` | `number` | `15` | Minutes the AI stays quiet after staff speak (`0` disables) |
+| `pauseMinutes` | `number` | `15` | Minutes the AI stays quiet after staff speak or escalation (`0` disables) |
+| `knowledge` | `Knowledge \| Ingestor` | `undefined` | Only an `Ingestor` splits `<guild>:public` vs `<guild>:staff` for non-staff vs staff requests; a plain `Knowledge` instance is searched directly even for non-staff requests. Staff messages pause the recipe instead of triggering search (pausing is not an access control). |
+| `onClose` | `(ticket) => Promise<void> \| void` | `undefined` | Hook called by `recipe.closeTicket(ticket)` (pair with `ticketSource.close`) |
+| `escalateTool` | `boolean` | `true` | Exposes `escalate_to_staff` tool so the model can ping staff and pause |
 | `store` | `AIStore` | `memoryStore()` | Persist pause timers and ticket thread history |
 | `model` / `persona` / `client` | — | gateway / support prompt / `ai` | Model config, prompt, or custom client |
 
@@ -33,6 +36,7 @@ Provides a per-guild Q&A helper backed by `createKnowledge` (`guild:${guildId}`)
 | Option | Type | Default | Purpose |
 | --- | --- | --- | --- |
 | `store` | `AIStore` | `memoryStore()` | Persist FTS5 knowledge docs and embeddings |
+| `ingest` | `Ingestor` | `undefined` | Reuse a `@vybebot/ai/ingest` ingestor instead of manual `/ask teach` only |
 | `adminRoleIds` | `readonly string[]` | `undefined` | Extra role IDs permitted to run `/ask teach` and `/ask forget` |
 | `model` / `persona` / `client` | — | gateway / helper prompt / `ai` | Model config, base prompt, or custom client |
 
@@ -113,9 +117,9 @@ client.once(Events.ClientReady, async (readyClient) => {
 - Missing `GatewayIntentBits.MessageContent` leaves `msg.content` empty in guilds, silently breaking `aiChannel`, `ticketSupport`, `serverHelper`, and `moderator`. `persona` DMs also require `GatewayIntentBits.DirectMessages` + `Partials.Channel`; `moderator` benefits from `GatewayIntentBits.GuildMembers` (without it `get_member` in `serverHelper` only searches cached members).
 - Leaving `store` unset defaults to `memoryStore()`, wiping `/ai setup` bindings, ticket `pausedUntil` timers, `/ask teach` docs, and user profiles on restart.
 - Calling `recipe.register(client)` without uploading `recipe.commands` via Discord `REST` leaves `/ai`, `/ask`, or `/chat` absent from the slash picker.
-- `recipes.aiChannel` allows anyone to run `/ai setup`; `recipes.ticketSupport` does not auto-enable `knowledge`; `recipes.moderator` classifies all non-bot messages unless ejected to filter staff/channels first; `recipes.moderator` approval tokens live in memory and expire on restart.
+- `recipes.aiChannel` allows anyone to run `/ai setup`; `recipes.moderator` classifies all non-bot messages unless ejected to filter staff/channels first; `recipes.moderator` approval tokens live in memory and expire on restart.
 - Ensure the bot's Discord role sits above target members and holds `ModerateMembers`/`KickMembers`/`BanMembers` (for `moderator`) or role-mention perms (for `ticketSupport` `"Call Staff"`).
 - `recipes.persona` shares one conversation thread per user across all servers and DMs (`scope: "user"`); avoid it if guild context must stay isolated per server.
 
-Go lower: [Assistant](./assistant.md) | [Adapters](./adapters.md) | [Memory and Knowledge](./memory-and-knowledge.md) | [Tools and I/O](./tools-and-io.md) | [Safety and Limits](./safety-and-limits.md)
+Go lower: [Assistant](./assistant.md) | [Adapters](./adapters.md) | [Ingestion](./ingestion.md) | [Memory and Knowledge](./memory-and-knowledge.md) | [Tools and I/O](./tools-and-io.md) | [Safety and Limits](./safety-and-limits.md)
 Go higher: [API Reference](./api-reference.md)

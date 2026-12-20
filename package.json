@@ -1,6 +1,6 @@
 {
   "name": "@vybebot/ai",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Provider-agnostic AI client and bot helpers for VybeBot (Discord and Telegram bots).",
   "license": "Apache-2.0",
   "repository": {
@@ -92,6 +92,11 @@
       "types": "./dist/assistant.d.ts",
       "import": "./dist/assistant.js",
       "default": "./dist/assistant.js"
+    },
+    "./ingest": {
+      "types": "./dist/ingest/index.d.ts",
+      "import": "./dist/ingest/index.js",
+      "default": "./dist/ingest/index.js"
     },
     "./discord": {
       "types": "./dist/discord/index.d.ts",

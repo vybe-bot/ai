@@ -27,8 +27,9 @@ Key methods on `AIMemoryV2`: `load({ speakerNames? })` (defaults `speakerNames =
 `createKnowledge` stores chunks in `AIStore` and fuses BM25 keyword search with vector embeddings via Reciprocal Rank Fusion (RRF, `k = 60`).
 
 - **Options**: `{ namespace, store?, embeddings?: "auto" | false, chunk?: { size?: 800, overlap?: 100 }, maxBytes?: 50MB, embedFn? }`.
-- **Methods**: `add`, `addMany`, `remove`, `list({ limit?, offset? })`, `count()`, `search(query, { topK = 5, filter? })`, and `asTool({ name?, description? })`.
-- **Automatic keyword-only fallback**: Under `embeddings: "auto"`, if `ai.embed` fails with `not_configured` or `model_unavailable` (e.g. Anthropic/Groq), `createKnowledge` marks the namespace keyword-only and uses BM25 without retrying embeddings.
+- **Methods**: `add`, `addMany` (batched embeddings), `remove`, `removeWhere(filter)`, `list({ limit?, offset? })`, `listForEviction(limit?)`, `count()`, `bytes()`, `isKeywordOnly()`, `reembed({ force?, batchSize? })`, `search(query, { topK = 5, filter? })`, and `asTool({ name?, description?, screenPromptInjection? })`.
+- **Keyword-only cooldown & recovery**: Under `embeddings: "auto"`, a failed embedding call during `search()` sets a 10-minute cooldown (`keywordOnlyUntil`) instead of permanently disabling vectors. On writes, failures store chunks with `embedding: null` without setting the cooldown. Call `kb.reembed()` after embeddings recover (or `kb.reembed({ force: true })` after a model/dimension change).
+- **Auto-feeding**: For Discord channels, closed tickets, websites, or custom polling sources, use `@vybebot/ai/ingest` (`references/ingestion.md`) instead of hand-writing sync loops.
 - **CJK search support**: `sqliteStore()` maintains both standard FTS5 (`ai_chunks_fts`) and a trigram FTS5 index (`ai_chunks_fts_trigram`, auto-backfilled on open) for 3+ character CJK queries, plus `LIKE` fallback for 1–2 character Han/Hiragana/Katakana/Hangul tokens; `memoryStore()` also counts CJK substring occurrences in BM25. Japanese, Chinese, and Korean queries work accurately even with `embeddings: false`.
 
 ## Example
@@ -124,4 +125,4 @@ export async function seedAndReply(
 - **Nested `filter` values & `maxBytes`**: `search(..., { filter })` checks strict `===` on top-level `metadata` keys; `maxBytes` counts both chunk UTF-8 bytes and `Float32Array` embedding bytes.
 
 Go lower: [Primitives](./primitives.md) | [Tools and I/O](./tools-and-io.md)
-Go higher: [Assistant](./assistant.md) | [Recipes](./recipes.md) | [API Reference](./api-reference.md)
+Go higher: [Ingestion](./ingestion.md) | [Assistant](./assistant.md) | [Recipes](./recipes.md) | [API Reference](./api-reference.md)
